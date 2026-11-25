@@ -34,6 +34,9 @@ en/
 tools/test_tone.aud
 tools/test_tone.wav
 tools/boot_preview.wav
+# 串口截图产物，tools/screenshot.py 随时可重新生成
+tools/screen*.png
+tools/bootlogo*.png
 # 测试用 MP3（第三方音频，不入库）
 tools/mp3bench/data/
 # 厂商 datasheet，按型号自行下载
