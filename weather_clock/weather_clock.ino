@@ -2775,7 +2775,13 @@ void setup() {
 
   splash("FETCHING WEATHER", "open-meteo.com", C_YEL);
   fetchWeather();
+  if (!wx.ok) fetchWeather();      // ★ 刚连上 WiFi 时 DNS/TCP 常要第二次才稳，补一发
   lastWxMs = millis();
+  // ★★ 失败必须留一个"重试时刻"。wxRetryMs 初值是 0，而 loop 里判断的是
+  //    (wxRetryMs && now > wxRetryMs) —— 为 0 就恒假，永远进不去。
+  //    以前这里只设 lastWxMs，于是「开机那一次拉天气失败 = 天气再也不会自己来」，
+  //    表现就是联网正常、时间正常、天气一栏一直空着，直到手动刷。
+  wxRetryMs = wx.ok ? 0 : millis() + 20000UL;
 
   audioLoad();          // 音频区：没有就只在日志里说一句，不影响启动
   // 双核流水线不在这里申请：见 gifTick()，只有切到 45/60fps 才建。
@@ -2941,8 +2947,11 @@ void loop() {
   if (wifiUp() && !userActive) {
     if (page != P_GIF && (wx.ok ? (now - lastWxMs > 600000UL) : (wxRetryMs && now > wxRetryMs))) {
       lastWxMs = now;
-      wxRetryMs = wx.ok ? 0 : now + 60000UL;
       fetchWeather();
+      // ★ 重试时刻必须在 fetch **之后**算。放前面用的是上一次的 wx.ok：
+      //   上一轮成功 → 先清零，接着这一轮又失败 → wxRetryMs 停在 0 → 再也不重试。
+      //   10 分钟定时刷新撞上一次网络抖动，天气就永久停更，和开机失败是同一个坑。
+      wxRetryMs = wx.ok ? 0 : now + 20000UL;
       if (page != P_GIF) fullRedraw = true;    // 数据变了，当前页整页重画
     }
   }
