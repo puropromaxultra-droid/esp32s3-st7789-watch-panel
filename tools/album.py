@@ -3,10 +3,15 @@
 """album.py —— 管理板子 U5 里的「专辑」：静态图和 GIF 混放，屏上长按 A/B 切换。
 
 板子端布局（16MB GD25Q128）：
-    0x000000 ~ 0x1FFFFF   内容区（前 2MB，每条 64KB 对齐，最多 12 条）
-    0x1FF000              索引扇区（这 2MB 的最后一个 4KB，独立擦写，不碰内容）
+    0x010000 ~ 0x1FFFFF   内容区 A 段（每条 64KB 对齐，最多 12 条）
     0x200000 ~ 0x5FFFFF   音乐环形缓冲（固件占，别碰）
+    0x600000 ~ 0x7FEFFF   内容区 B 段（A 段满了自动往这儿放，绕开环形区）
+    0x7FF000              索引扇区（独立擦写，不碰内容）
     0x800000              整段音频 AUDB
+
+★ 为什么索引在 0x7FF000：前 2MB 装两条大 GIF 就满了，而 6~8MB 一直空着。
+   搬到这儿以后内容区合计 ~4MB，静态图才有地方放 112.5KB 的原色帧（ver2）。
+   老索引（0x1FF000 / 0xFF000）固件仍会读，add 一次就迁到新地址。
 
 用法：
     python tools/album.py list                  # 看板子里有什么
@@ -47,7 +52,9 @@ sys.path.insert(0, HERE)
 from upload_gif import Wire, BLK            # noqa: E402  复用上传协议的实现
 
 DATA_MIN = 0x010000          # 内容区最早地址（0~64KB 留空）
-DATA_MAX = 0x1FF000          # 上限 = 索引起点（前 2MB 的最后一个扇区），再往上就撞索引了
+DATA_MAX = 0x7FF000          # 上限 = 索引起点（8MB 音频区下面那 4KB）
+RING_MIN = 0x200000          # 音乐环形区 2~6MB（固件在用，内容区必须绕开）
+RING_MAX = 0x600000
 ALB_MAX = 12
 NAME_LEN = 8
 
@@ -179,8 +186,21 @@ def make_blob(path):
     return blob, frames
 
 
+def place(cur, size):
+    """这条内容该放哪：64KB 对齐，且不能压到音乐环形区（2~6MB）。"""
+    a = align64k(max(cur, DATA_MIN))
+    if a < RING_MAX and a + size > RING_MIN:
+        a = RING_MAX              # 会撞到环形区（或已经在里面）→ 跳到 B 段开头
+    return a
+
+
 def max_frame(blob):
-    """blob 里最大的单帧字节数 —— 固件就是按这个值预留帧缓冲的。"""
+    """blob 里最大的单帧字节数 —— 固件就是按这个值预留帧缓冲的。
+
+    ver2（原色单帧）整帧直接读进 fb，**不占固件缓冲**，所以返回 0。
+    """
+    if struct.unpack_from("<H", blob, 4)[0] >= 2:
+        return 0
     frames = struct.unpack_from("<H", blob, 10)[0]
     oaddr = (24 + frames * 2 + 3) & ~3
     offs = struct.unpack_from("<%dI" % (frames + 1), blob, oaddr)
@@ -287,7 +307,7 @@ def main():
         for path in a.files:
             blob, frames = make_blob(path)
             mf = max_frame(blob)
-            addr = align64k(cur)
+            addr = place(cur, len(blob))
             if addr + len(blob) > DATA_MAX:
                 sys.exit("内容区满了：需要 0x%X，上限 0x%X（先 rm 几条腾地方）"
                          % (addr + len(blob), DATA_MAX))

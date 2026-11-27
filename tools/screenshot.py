@@ -11,6 +11,7 @@
 
 协议：先一行 "[fb] 240 240"，随后每行 240 个像素的 4 位 hex（RGB565），最后 "[fb] end"。
 """
+import re
 import sys, time, io
 import serial
 import serial.tools.list_ports as lp
@@ -25,9 +26,19 @@ def pick_port():
 
 
 def main():
-    cmd = (sys.argv[1] if len(sys.argv) > 1 else 'Z')
-    port = sys.argv[2] if len(sys.argv) > 2 else pick_port()
-    out = 'tools/bootlogo.png' if cmd == 'z' else 'tools/screen.png'
+    # 用法：screenshot.py [Z|z] [端口] [--pre 预置命令] [--out 文件]
+    argv = [a for a in sys.argv[1:]]
+    pre, out, wait = '', None, 0.0
+    if '--pre' in argv:
+        i = argv.index('--pre'); pre = argv[i + 1]; del argv[i:i + 2]
+    if '--wait' in argv:
+        i = argv.index('--wait'); wait = float(argv[i + 1]); del argv[i:i + 2]
+    if '--out' in argv:
+        i = argv.index('--out'); out = argv[i + 1]; del argv[i:i + 2]
+    cmd = (argv[0] if len(argv) > 0 else 'Z')
+    port = argv[1] if len(argv) > 1 else pick_port()
+    if out is None:
+        out = 'tools/bootlogo.png' if cmd == 'z' else 'tools/screen.png'
 
     s = serial.Serial()
     s.port = port
@@ -38,6 +49,22 @@ def main():
     s.open()
     time.sleep(0.3)
     s.reset_input_buffer()
+    # ★ 先排空：上一次导出可能还在路上（115200 下一帧 dump 要 ~15 秒），
+    #   直接发命令会把"上一份的尾巴"当成这一份的头，解析出 'end' 这种鬼东西。
+    tq = time.time()
+    while time.time() - tq < 4:
+        if not s.read(65536):
+            break
+    s.reset_input_buffer()
+    if wait:
+        time.sleep(wait)          # 等开机日志走完（开串口可能触发复位）
+        s.reset_input_buffer()
+    if pre:
+        # ★ 在同一个串口会话里先把页面/专辑切到位再 dump —— 分成两次开串口，
+        #   板子会被 DTR 复位（实测），截到的就是开机画面。
+        s.write(pre.encode())
+        time.sleep(2.5)
+        s.reset_input_buffer()
     s.write(cmd.encode())
 
     buf = bytearray()
@@ -54,13 +81,14 @@ def main():
     if '[fb]' not in txt:
         raise SystemExit('没收到帧缓冲数据：%r' % txt[-300:])
 
-    body = txt.split('[fb]', 1)[1]
-    lines = body.splitlines()
-    # 第一行是尺寸，之后是像素行
-    dims = lines[0].split()
-    W, H = int(dims[0]), int(dims[1])
+    # ★ 取**最后一个** "[fb] W H" 段：前面可能是上一次没吃完的尾巴
+    ms = list(re.finditer(r'\[fb\]\s+(\d+)\s+(\d+)\s*\n', txt))
+    if not ms:
+        raise SystemExit('没收到尺寸行：%r' % txt[-200:])
+    W, H = int(ms[-1].group(1)), int(ms[-1].group(2))
+    lines = txt[ms[-1].end():].splitlines()
     rows = []
-    for l in lines[1:]:
+    for l in lines:          # lines[0] 已经是第一行像素（尺寸行在上面切掉了）
         l = l.strip()
         # ★ 播放/推流时会有日志插进来，一行可能被拼接成更长；只要前 W*4 个字符都是 hex 就收
         if len(l) >= W * 4 and all(c in '0123456789abcdefABCDEF' for c in l[:W * 4]):

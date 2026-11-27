@@ -15,6 +15,12 @@
 //       ---- dataOff ----
 //       RLE: 每段 4 字节 = count(u16) + color565(u16)
 //
+// ★ version = 2：单帧「原色」blob（静态图片用）。布局同上，只把帧数据换成
+//   **整帧 RGB565 大端字节**（240×240×2 = 115200 字节），一个像素不量化。
+//   解出来直接就是 fb 的字节序（高字节在前），u5readRaw 读进 fb 就能推屏，
+//   连解码都省了 —— 代价是一帧 112.5KB，只有静态图才划算。
+//   ★ 为什么必须有它：RLE 单帧要塞进 ~40KB 的内部 RAM 缓冲，240×240 的照片
+//     只能被砍到每通道 2 bit（实测那种图全屏只剩 17 种颜色，色差惨不忍睹）。
 // 帧数据是逐帧预读到 PSRAM 再解码的：一帧最大约 40KB，40MHz 读只要 10ms，
 // 而且不跟 LCD 的 SPI 抢总线（U5 在 HSPI，LCD 在 FSPI）。
 // ============================================================
@@ -39,6 +45,7 @@ struct GifStore {
   uint32_t crc     = 0;
   uint16_t delayMs[GIF_MAX_FRAMES];
   uint32_t off[GIF_MAX_FRAMES + 1];
+  bool     raw     = false;        // ver2：单帧原色（整帧直接读进 fb，不走 buf）
   uint8_t *buf     = nullptr;      // 当前帧 RLE（内部 RAM）
   uint32_t bufCap  = 0;
   uint32_t needCap = 0;            // 最大帧需要多少字节（load 时算好，懒分配）
@@ -55,11 +62,13 @@ static inline uint16_t gif_rd16(const uint8_t *p) {
 }
 
 // ================= 专辑：U5 里存多条内容，可切换 =================
-// 内容区 = 0x000000 ~ 0x1FFFFF（前 2MB，2MB 之上是音乐环形缓冲，别碰）。
-// 索引单独占这 2MB 的**最后一个 4KB 扇区**（0x1FF000），**不碰内容区** —— 所以老固件
-// 写的那条 GIF 不用重传：扫不到索引时自动把 0 地址的 blob 当成第 1 条。
-// ★ 早期版本把索引放在 0xFF000，白扔了 1MB 空间；现在优先读新地址，读不到再回退旧地址，
-//   所以老索引不会丢（album.py add 一次就会写到新地址，完成迁移）。
+// 内容区 = 0x010000 ~ 0x1FFFFF + 0x600000 ~ 0x7FEFFF（跳过音乐环形区）。
+// 索引单独占 **0x7FF000** 的 4KB 扇区（紧贴 8MB 的音频区下沿），**不碰内容区**。
+// ★ 地址演进：0xFF000（初版）→ 0x1FF000（2MB 版）→ 0x7FF000（现在）。
+//   为什么又搬：前 2MB 装两条大 GIF 就满了（"内容区满了"），而 16MB 的片子
+//   2~6MB 被音乐环形缓冲占着、6~8MB 一直空着。搬索引到 0x7FF000 后
+//   内容区多出 6~8MB 这两块，静态图片才有地方放 112.5KB 的原色帧。
+// ★ 三层回退：0x7FF000 → 0x1FF000 → 0xFF000，老索引永远读得到（add 一次即迁移）。
 //
 // 索引扇区：  "GIDX" | ver=2 | count | dataEnd | 条目[count] × 24B
 // 条目：      off u32 | bytes u32 | frames u16 | w u16 | h u16 | kind u8 | pad u8 | name[8]
@@ -68,8 +77,12 @@ static inline uint16_t gif_rd16(const uint8_t *p) {
 // 每条内容都是一个完整的 GIFB blob（单帧图 = frames=1 的 blob），起始地址 64KB 对齐，
 // 这样擦除时不会误伤邻居。
 #define ALB_MAX        12
-#define ALB_IDX_ADDR      0x1FF000UL   // 2MB 内容区的最后一个扇区
-#define ALB_IDX_ADDR_OLD  0x0FF000UL   // 老固件放这儿（只读，兼容用）
+#define ALB_IDX_ADDR      0x7FF000UL   // 索引扇区（音频区 0x800000 下面那 4KB）
+#define ALB_IDX_ADDR_V2   0x1FF000UL   // 上一代（2MB 内容区版），只读兼容
+#define ALB_IDX_ADDR_OLD  0x0FF000UL   // 最初那代，只读兼容
+#define ALB_RING_MIN      0x200000UL   // 音乐环形区 2~6MB：内容区要绕开它
+#define ALB_RING_MAX      0x600000UL
+#define ALB_DATA_MAX      0x7FF000UL   // 内容区上限（= 索引扇区起点）
 #define ALB_MAGIC     0x58444947UL   // 'G','I','D','X'
 #define ALB_DATA_MIN  0x010000UL     // 新条目最早从这里开始
 #define ALB_NAME      8
@@ -110,14 +123,15 @@ static void albumScan() {
   if (!u5ok) return;
 
   uint8_t h[16];
-  uint32_t idxAddr = ALB_IDX_ADDR;
-  u5readRaw(idxAddr, h, sizeof(h));
-  if (!(gif_rd32(h) == ALB_MAGIC && gif_rd16(h + 4) == 2)) {
-    // 回退：早期固件把索引写在 0xFF000 —— 读得到就继续用它，下次 add 会迁到新地址
-    u5readRaw(ALB_IDX_ADDR_OLD, h, sizeof(h));
+  static const uint32_t kIdx[3] = { ALB_IDX_ADDR, ALB_IDX_ADDR_V2, ALB_IDX_ADDR_OLD };
+  uint32_t idxAddr = kIdx[0];
+  for (uint8_t k = 0; k < 3; k++) {
+    u5readRaw(kIdx[k], h, sizeof(h));
     if (gif_rd32(h) == ALB_MAGIC && gif_rd16(h + 4) == 2) {
-      idxAddr = ALB_IDX_ADDR_OLD;
-      Serial.println("[alb] 老索引 @0xFF000，add 一次即迁移到 0x1FF000");
+      idxAddr = kIdx[k];
+      if (k) Serial.printf("[alb] 老索引 @0x%06lX，add 一次即迁移到 0x%06lX\n",
+                           (unsigned long)idxAddr, (unsigned long)ALB_IDX_ADDR);
+      break;
     }
   }
   if (gif_rd32(h) == ALB_MAGIC && gif_rd16(h + 4) == 2) {
@@ -209,6 +223,9 @@ static uint32_t gifMaxFrameAll() {
   for (uint8_t k = 0; k < albumN; k++) {
     const AlbumEntry &e = album[k];
     if (e.frames == 0 || e.frames > GIF_MAX_FRAMES || !e.bytes) continue;
+    uint16_t bver = 1;
+    u5readRaw(e.off + 4, (uint8_t *)&bver, 2);   // blob 版本（小端）
+    if (bver >= 2) continue;                     // 原色帧：整帧直接进 fb，不占 buff
     uint32_t oaddr = e.off + 24 + (uint32_t)e.frames * 2;
     oaddr = (oaddr + 3) & ~3UL;
     u5readRaw(oaddr, (uint8_t *)offs, ((size_t)e.frames + 1) * 4);
@@ -261,8 +278,15 @@ static bool gifLoadAt(uint32_t base) {
   gif.dataOff     = gif_rd32(hdr + 20);
   gif.base        = base;               // ★ gifLoadFrame 读帧要用它（漏了这行会一直读 0 地址）
 
-  if (ver != 1 || gif.frames == 0 || gif.frames > GIF_MAX_FRAMES) {
+  if ((ver != 1 && ver != 2) || gif.frames == 0 || gif.frames > GIF_MAX_FRAMES) {
     Serial.printf("[gif] blob 头异常 ver=%u frames=%u\n", ver, gif.frames);
+    return false;
+  }
+  gif.raw = (ver >= 2);
+  if (gif.raw && (gif.frames != 1 || gif.dataBytes != (uint32_t)gif.w * gif.h * 2)) {
+    Serial.printf("[gif] ver2 只支持单帧原色 frames=%u data=%lu\n",
+                  (unsigned)gif.frames, (unsigned long)gif.dataBytes);
+    gif.raw = false;
     return false;
   }
 
@@ -284,6 +308,18 @@ static bool gifLoadAt(uint32_t base) {
                   (unsigned long)gif.off[0], (unsigned long)gif.off[gif.frames],
                   (unsigned long)gif.dataBytes);
     return false;
+  }
+
+  // ★ 原色帧（ver2）：整帧 115200 字节直接读进 fb，不申请任何缓冲
+  if (gif.raw) {
+    // ★ 不动 bufCap：原来那块 40KB 留着，切回 RLE 条目时直接复用，
+    //   否则每切一次都要 free+malloc，堆很容易碎掉。
+    gif.needCap = 0;
+    gif.ok = true;
+    Serial.printf("[gif] U5@%luK: 原色单帧 %dx%d  %lu KB（直读 fb，不占缓冲）\n",
+                  (unsigned long)(base / 1024), gif.w, gif.h,
+                  (unsigned long)(gif.dataBytes / 1024));
+    return true;
   }
 
   // 按最大帧分配
@@ -345,6 +381,7 @@ static bool gifLoad() {
 
 // 真正把帧缓冲拿到手。已经在手上就是 true。失败返回 false（GIF 页会画空）。
 static bool gifEnsureBuf() {
+  if (gif.raw) return true;      // 原色帧不走帧缓冲
   if (gif.buf) return true;
   if (!gif.ok || !gif.needCap) return false;
   // 内部 RAM 优先：双核流水线里 core0 读 RLE、core1 推屏同时进行，

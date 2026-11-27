@@ -1599,7 +1599,12 @@ static uint32_t gifFrameMs(uint16_t f) {
   return d;
 }
 
+// ★ 单帧内容（静态图）只画一次：以前每秒重画 30 次白烧 CPU，
+//   原色帧重画一次就要重读 112.5KB（40ms），必须停。
+static bool gifStaticDone = false;
+
 static void gifReset() {
+  gifStaticDone = false;
   gifFrame = 0;
   gifNextUs = micros();
   dirtyClear();
@@ -1633,6 +1638,17 @@ static void gifHudDraw() {
 static void drawGifFrame(uint16_t f) {
   uint32_t t0 = micros();
 
+  if (gif.raw) {
+    // ---- 0) 原色单帧（blob ver2）：115200 字节整帧直接读进 fb ----
+    //   blob 里存的就是「高字节在前」的 RGB565，和 fb 的预交换格式一模一样，
+    //   所以只搬字节：不解码、不换序，一个像素都没损失。
+    //   代价是 112.5KB/帧 —— 只有静态图这么干，动图还是走 RLE。
+    uint32_t len = gif.off[1] - gif.off[0];
+    uint32_t cap = (uint32_t)W * H * 2;
+    if (len > cap) len = cap;
+    u5readRaw(gif.base + gif.dataOff + gif.off[f], (uint8_t *)fb, len);
+    if (len < cap) memset((uint8_t *)fb + len, 0, cap - len);   // 短了补黑，绝不花屏
+  } else {
   // ---- 1) U5 读整帧 RLE（HSPI 40MHz，约 9ms）→ 解压到 fb ----
   // 解压内层改成 16 位整字写（bswap 成大端），比原来逐字节 *p++ 两次快约一倍。
   uint32_t flen = gifLoadFrame(f);
@@ -1658,6 +1674,7 @@ static void drawGifFrame(uint16_t f) {
     uint16_t be = (uint16_t)((col >> 8) | (col << 8));   // fb 按大端字节序存
     uint16_t *pe = p + cnt;
     while (p < pe) *p++ = be;
+  }
   }
   uint32_t t1 = micros();
   gifHudDraw();                     // 序号覆盖层（切换后 1.8 秒内），要赶在推屏之前
@@ -1921,6 +1938,8 @@ static void gifSwitch(int dir) {
 
 static void gifTick() {
   if (!gif.ok) { gifTickNoData(); return; }
+  // 单帧且已经画好（HUD 也收起了）→ 没事可做，别再重画
+  if (gif.frames == 1 && gifStaticDone && !gifHudOn()) return;
 
   // 默认 30fps（cap=30）。45 档帧间隔只有 22ms，贴着扫屏周期，肉眼更易看到撕裂；
   // 曾经试过「插 USB 45 / 电池 30」自动切换，但充满后 bat.state 在 FULL/DSG 之间
@@ -1930,7 +1949,12 @@ static void gifTick() {
   uint32_t nowUs = micros();
   int32_t  ahead = (int32_t)(gifNextUs - nowUs);
   if (ahead > 0) {
-    if (ahead > 1500) delayMicroseconds((uint32_t)ahead - 700);  // 粗等，留余量给主循环
+    // ★★ 大延时绝不能忙等：静态图（单帧）的帧延时是 65535ms，第一次画完后
+    //   ahead 会变成 6500 万微秒 —— delayMicroseconds 是**原地空转**，
+    //   主循环会被冻住 65 秒（串口不响应、按键全哑），看起来像死机。
+    //   >20ms 一律交给调度器睡。
+    if (ahead > 20000)      vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 700) / 1000U));
+    else if (ahead > 1500)  delayMicroseconds((uint32_t)ahead - 700);
     return;
   }
 
@@ -1944,10 +1968,16 @@ static void gifTick() {
   static uint8_t gpTry = 0;
   if (!gpOk && gifCap() >= 45 && gpTry < 3) { gpTry++; gpBegin(); }
   // HUD 期间一律走单核：流水线是按块直接推屏的，插不进覆盖层（45→43fps 看不出来）
-  if (gpOk && gifCap() >= 45 && !gifHudOn()) gpPushFrame(gifFrame);
-  else                                       drawGifFrame(gifFrame);
+  if (gpOk && gifCap() >= 45 && !gifHudOn() && !gif.raw) gpPushFrame(gifFrame);
+  else                                                   drawGifFrame(gifFrame);
+  // 单帧：HUD 还在时一直重画（覆盖层要跟着），HUD 收起后再画一帧干净的就收工
+  if (gif.frames == 1) gifStaticDone = !gifHudOn();
   uint32_t spent = micros() - t0us;
   uint32_t want  = gifFrameMs(gifFrame) * 1000UL;
+  // ★ 单帧（静态图）不需要"下一帧"：blob 里的延时是 65535ms，直接拿来当节拍
+  //   会让上面那条 ahead 变成 65 秒。压到 1 秒——HUD 收起来后 gifStaticDone
+  //   就会让 gifTick 在开头直接 return，这一秒只是给 HUD 留重画机会。
+  if (gif.frames == 1 && want > 1000000UL) want = 1000000UL;
   if (spent > want) gifSkipCnt++;                    // 绘制比目标还慢，没得等
 
   // ★ 帧间隔抖动统计：想要"不跳"，帧间隔必须稳定贴着 want。
