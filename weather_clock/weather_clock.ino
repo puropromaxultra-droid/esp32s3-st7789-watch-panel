@@ -155,14 +155,54 @@ static inline int imax(int a, int b) { return a > b ? a : b; }
 // Q1 只是低边开关，背光 LED 串在 3V3 上无限流 —— 全亮时电流很大。
 // 用 LEDC 调占空比，35% 亮度已经够看，电流直接降到三分之一。
 #define BL_DEFAULT 35
-static uint8_t blPct = BL_DEFAULT;
-static bool    blPwm = false;
+static uint8_t blPct    = BL_DEFAULT;     // 当前真正写进 PWM 的值
+static bool    blPwm    = false;
+
+// ★★ 自动调暗（2026-12-05）：没人管的时候把背光降到设定亮度的 30%（下限 5%）。
+//   背光是整机第一大功耗，夜里 35% 亮着也刺眼。调暗只改占空比 ——
+//   不动画面、不碰 SPI、不给 GIF 节拍添任何麻烦，随时能瞬间回来。
+static uint8_t  blBright = BL_DEFAULT;    // 用户设定亮度 5~100
+static uint8_t  blDimIdx = 3;             // DIM_TAB 下标（3 = 30 秒），0 = 不自动调暗
+static bool     blDimmed = false;         // 现在是否处在"已调暗"
+static bool     blLowBat = false;         // 低压保护已经把背光压到 12%（见 loop 里那段）
+static uint32_t blActMs  = 0;             // 最后一次用户操作（按键/串口/翻页）
+static bool     blDirty  = false;         // 待写 NVS
+static uint32_t blSaveMs = 0;
+static const uint16_t DIM_TAB[] = { 0, 10, 20, 30, 60, 120, 300 };    // 秒
+#define DIM_N ((uint8_t)(sizeof(DIM_TAB) / sizeof(DIM_TAB[0])))
+
+static uint8_t blDimPct() {               // 调暗后输出多少
+  uint16_t d = (uint16_t)blBright * 30 / 100;
+  return d < 5 ? 5 : (uint8_t)d;
+}
 
 static void blSet(uint8_t pct) {
   if (pct > 100) pct = 100;
   blPct = pct;
   if (blPwm) ledcWrite(PIN_BL, (uint32_t)255 * pct / 100);
   else digitalWrite(PIN_BL, pct > 0 ? HIGH : LOW);
+}
+
+// 有任何操作就叫醒：立刻回设定亮度，并重新开始计时
+static void blWake() {
+  blActMs = millis();
+  if (blLowBat) return;                        // 低压保护期间别把亮度顶回去
+  if (blDimmed) { blDimmed = false; blSet(blBright); }
+}
+
+// 主循环每轮调一次，开销就是一次减法比较
+static void blTick() {
+  if (blLowBat) return;                        // 低压保护接管，自动调暗让位
+  if (blDimIdx == 0) { if (blDimmed) { blDimmed = false; blSet(blBright); } return; }
+  if (!blDimmed && (uint32_t)(millis() - blActMs) >= (uint32_t)DIM_TAB[blDimIdx] * 1000UL) {
+    blDimmed = true;
+    blSet(blDimPct());
+    // ★ 这条日志很重要：调暗是被动发生的，不发串口命令就看不到状态；
+    //   而任何串口命令都会立刻 blWake() 把它唤醒 —— 所以只能靠日志确认它真的触发过。
+    if (!quietLog) Serial.printf("[bl] 自动调暗 %u%% -> %u%%（静置 %us）\n",
+                                 (unsigned)blBright, (unsigned)blPct,
+                                 (unsigned)DIM_TAB[blDimIdx]);
+  }
 }
 
 // ---------------- SPI 底层 ----------------
@@ -419,9 +459,12 @@ static void fillScreen(uint16_t c) { fillRect(0, 0, W, H, c); }
 
 // ---------------- 页面 ----------------
 // 顺序：GIF → 时钟 → 预报 → 太阳月亮 → 空气 → 系统
-enum { P_GIF = 0, P_CLOCK, P_FORECAST, P_SUN, P_MUSIC, P_BAT, P_SYS, P_MAX };
+enum { P_GIF = 0, P_CLOCK, P_FORECAST, P_SUN, P_MUSIC, P_BAT, P_SYS, P_SET, P_MAX };
 static uint8_t page = P_GIF;
 #define PAGE_COUNT P_MAX
+// 整页重画标志。★ 必须定义在这里：设置页的调值函数 blAdjust 在 2300 行左右就要用它，
+//   而它原来跟 WiFi 状态那堆变量放在 2500 行之后，顺序上够不到（编译报 not declared）。
+static bool fullRedraw = true;
 
 // ---------------- 天气数据 ----------------
 #define NDAYS 3
@@ -2265,6 +2308,85 @@ static void gifTick() {
   }
 }
 
+// ---------------- 页 8：设置（自动调暗 / 亮度） ----------------
+// 只有两个键、两项参数，靠"选中项"切换：
+//   短按 A = 换选中项（DIM ⇄ BRIGHT）   短按 B = 翻到下一页
+//   长按 A = 当前项减（按住连发）       长按 B = 当前项加
+// 为什么短按 A 不翻页：没有第三个键，「换项」这个动作总得占一个按法。
+// 想往上一页就按 B 转一圈，或者 A+B 直接回时钟。
+static uint8_t setSel = 0;                  // 0 = 自动调暗时间，1 = 亮度
+
+static void drawSetPage() {
+  char b[24];
+  drawPageTag("SETTINGS");
+
+  for (int i = 0; i < 2; i++) {
+    const bool sel = (setSel == i);
+    const int  y   = 44 + i * 80;
+    const uint16_t col = sel ? C_CYAN : C_GRAY;
+
+    fillRect(0, y, W, 72, sel ? C_LINE : C_BG);     // 整行底（C_CARD 太暗，选中几乎看不出来）
+    if (sel) fillRect(0, y, 4, 72, C_CYAN);         // 左侧选中条
+
+    if (i == 0) {
+      text("DIM AFTER", 16, y + 8, col, 1);
+      if (blDimIdx == 0)          snprintf(b, sizeof(b), "OFF");
+      else if (DIM_TAB[blDimIdx] < 60) snprintf(b, sizeof(b), "%us", (unsigned)DIM_TAB[blDimIdx]);
+      else                        snprintf(b, sizeof(b), "%umin", (unsigned)(DIM_TAB[blDimIdx] / 60));
+      text(b, W - 16 - textW(b, 2), y + 2, C_WHITE, 2);
+
+      const int bw = W - 32;
+      const int pw = (int)((uint32_t)bw * blDimIdx / (uint32_t)(DIM_N - 1));
+      fillRect(16, y + 40, bw, 6, C_TRACK);
+      if (pw > 0) fillRect(16, y + 40, pw, 6, sel ? C_CYAN : C_GRAY);
+      text("OFF", 16, y + 52, C_GRAY2, 1);
+      text("5m", W - 16 - textW("5m", 1), y + 52, C_GRAY2, 1);
+    } else {
+      text("BRIGHT", 16, y + 8, col, 1);
+      snprintf(b, sizeof(b), "%u%%", (unsigned)blBright);
+      text(b, W - 16 - textW(b, 2), y + 2, C_WHITE, 2);
+
+      const int bw = W - 32;
+      const int pw = (int)((uint32_t)bw * (uint32_t)(blBright - 5) / 95U);
+      fillRect(16, y + 40, bw, 6, C_TRACK);
+      if (pw > 0) fillRect(16, y + 40, pw, 6, sel ? C_CYAN : C_GRAY);
+      snprintf(b, sizeof(b), "dim to %u%%", (unsigned)blDimPct());
+      text(b, 16, y + 52, C_GRAY2, 1);
+    }
+  }
+
+  hline(14, W - 14, 200, C_LINE);
+  text("tap A: item", 14, 208, C_GRAY2, 1);
+  text("hold A-/B+", 14, 220, C_GRAY2, 1);
+}
+
+// 设置页调值：dir=+1 加、-1 减。长按的首次和连发都走这里（连发才能从 5% 扫到 100%）。
+static void blAdjust(int dir) {
+  if (setSel == 0) {                              // 自动调暗时间（0 = 关）
+    int i = (int)blDimIdx + (dir > 0 ? 1 : -1);
+    if (i < 0) i = 0;
+    if (i > (int)DIM_N - 1) i = (int)DIM_N - 1;
+    if (i == (int)blDimIdx) return;               // 到头顶了，别刷屏
+    blDimIdx = (uint8_t)i;
+    if (blDimIdx == 0) { blDimmed = false; blSet(blBright); }
+  } else {                                        // 亮度，5~100 步进 5
+    int v = (int)blBright + (dir > 0 ? 5 : -5);
+    if (v < 5) v = 5;
+    if (v > 100) v = 100;
+    if (v == (int)blBright) return;
+    blBright = (uint8_t)v;
+    blDimmed = false;
+    blSet(blBright);
+  }
+  blActMs = millis();                             // 调值本身就说明"有人在用"
+  blDirty = true;
+  blSaveMs = millis();
+  fullRedraw = true;
+  if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
+  if (!quietLog) Serial.printf("[bl] bright=%u%% dim=%us sel=%u\n",
+                               (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx], (unsigned)setSel);
+}
+
 static void drawAll(const struct tm *t) {
   fillScreen(C_BG);
   switch (page) {
@@ -2273,6 +2395,7 @@ static void drawAll(const struct tm *t) {
     case P_MUSIC:    drawMusicPage(); break;
     case P_BAT:      drawBatPage(); break;
     case P_SYS:      drawSysPage(); break;
+    case P_SET:      drawSetPage(); break;
     default:
       drawHeader(t);
       drawClock(t);
@@ -2441,7 +2564,6 @@ static uint32_t wxRetryMs  = 0;
 static int      lastSec    = -1;
 static int      lastDay    = -1;
 static int      lastNet    = -1;     // 0 断 1 通
-static bool     fullRedraw = true;
 
 // ---------------- 按钮（轻触开关，内部上拉） ----------------
 struct Btn {
@@ -2623,6 +2745,8 @@ static void handleButtons() {
     int idx  = e & 3;
     int kind = (e & 8) ? 3 : ((e & 4) ? 2 : 1);
 
+    blWake();                                  // 任何按键都算「有人在用」：回亮度 + 重新计时
+
     if (idx == 2) {                            // 双键同按：时钟页刷天气 / 其它页回时钟
       if (page == P_CLOCK) {
         // ★ 换表盘已经交给「单键长按」了（见下面），双键在这里做原来的"立即刷天气"。
@@ -2641,6 +2765,14 @@ static void handleButtons() {
 
     if (kind == 1) {
       pendingFlipMs = td ? td : millis();     // 计时从"手指按下"算，不是从"程序看到"算
+      // 设置页：A 短按 = 换选中项（DIM ⇄ BRIGHT），不翻页；B 短按照旧翻下一页
+      if (page == P_SET && idx == 0) {
+        setSel ^= 1;
+        fullRedraw = true;
+        if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
+        if (!quietLog) Serial.printf("[ui] set sel=%u\n", (unsigned)setSel);
+        continue;
+      }
       if (idx) gotoPage((uint8_t)((page + 1) % PAGE_COUNT));                    // B 下一页
       else     gotoPage((uint8_t)((page + PAGE_COUNT - 1) % PAGE_COUNT));       // A 上一页
       // 提示音去重：连按时不排队，否则一次快翻会攒下好几声"嘀"
@@ -2649,7 +2781,9 @@ static void handleButtons() {
     }
 
     // ---- 长按：2 = 首次触发，3 = 按住不放的连发 ----
-    if (page == P_MUSIC) {
+    if (page == P_SET) {
+      blAdjust(idx ? +1 : -1);                // 设置页：A 减 / B 加（连发能从 5% 扫到 100%）
+    } else if (page == P_MUSIC) {
       musicVol(idx ? +1 : -1);                // 音乐页：A 音量− / B 音量+（可按住扫）
     } else if (page == P_GIF && albumN > 1) {
       if (kind == 2) {                        // 只认首次：连发会把 300KB 一条条读爆
@@ -2721,18 +2855,27 @@ static void handleSerial() {
   while (Serial.available()) {
     int c = Serial.read();
     uint32_t hz = 0;
+    blWake();                       // 串口有动作也算"有人在用"——调试时别把屏调暗了
     // 网络阻塞期间的让步调用里：重活（上传/自检/U5 读）一律不做，否则等于在请求里套请求
     if (inNet && (c == 'U' || c == 'A' || c == 'x' || c == 't')) continue;
     if (c == 'B') { btnPush(1, 1, millis()); continue; }   // 注入一次"B 键短按"（等价于按压，测试用）
     if (c == 'l') { btnPush(0, 2, millis()); continue; }   // 注入"长按 A"（页面动作，测试用）
     if (c == 'L') { btnPush(1, 2, millis()); continue; }   // 注入"长按 B"
     if (c == 'H') { btnPush(2, 2, millis()); continue; }   // 注入"双键同按"（回时钟）
-    if (c == 'P') {                                        // 当前页面 / 音量 / 播放状态
-      static const char *pn[] = { "GIF", "CLOCK", "FORECAST", "SUN", "MUSIC", "BAT", "SYS" };
-      Serial.printf("[ui] page=%u/%u %s  vol=%u%% mute=%d stream=%d\n",
+    if (c == 'O') { gotoPage(P_SET); continue; }           // 直接跳到设置页（调亮度用）
+    if (c == 'o') {                                        // 设置页：切换选中项（等价短按 A）
+      if (page == P_SET) { setSel ^= 1; fullRedraw = true; }
+      Serial.printf("[ui] set sel=%u  page=%u\n", (unsigned)setSel, (unsigned)(page + 1));
+      continue;
+    }
+    if (c == 'P') {                                        // 当前页面 / 音量 / 亮度 / 播放状态
+      static const char *pn[] = { "GIF", "CLOCK", "FORECAST", "SUN", "MUSIC", "BAT", "SYS", "SET" };
+      Serial.printf("[ui] page=%u/%u %s  vol=%u%% mute=%d stream=%d | bl=%u%% dim=%us%c sel=%u\n",
                     (unsigned)(page + 1), (unsigned)PAGE_COUNT,
                     page < P_MAX ? pn[page] : "?", (unsigned)spkVol, (int)spkMute,
-                    (int)mus.stream);
+                    (int)mus.stream,
+                    (unsigned)blPct, (unsigned)DIM_TAB[blDimIdx],
+                    blDimmed ? 'D' : ' ', (unsigned)setSel);
       continue;
     }
     if (c == 'V') {                       // 专辑列表（tools/album.py 解析这个）
@@ -2939,9 +3082,18 @@ static void handleSerial() {
       gotoPage((uint8_t)((page + PAGE_COUNT - 1) % PAGE_COUNT));
       continue;
     }
-    if (c == '[' || c == ']') {           // 调背光亮度
-      blSet((uint8_t)(c == ']' ? imin(100, blPct + 10) : imax(0, blPct - 10)));
-      Serial.printf("[bl] %u%%\n", blPct);
+    if (c == '[' || c == ']') {           // 调背光亮度（改的是**设定值**，会存 NVS）
+      int v = (int)blBright + (c == ']' ? 10 : -10);
+      if (v < 5) v = 5;
+      if (v > 100) v = 100;
+      blBright = (uint8_t)v;
+      blLowBat = false;
+      blDimmed = false;
+      blSet(blBright);
+      blActMs = millis();
+      blDirty = true; blSaveMs = millis();
+      fullRedraw = true;
+      Serial.printf("[bl] %u%%\n", (unsigned)blBright);
       continue;
     }
     if (c == 'g') {                       // 回到 GIF 页
@@ -3043,18 +3195,25 @@ void setup() {
 
   lcdInit();
   spkInit();                          // I2S 独立任务（core0/优先级1），不占帧管线
-  {                                   // 音量 / 表盘样式从 NVS 恢复（首次 55% / CLASSIC）
+  {                                   // 音量 / 表盘 / 亮度 / 调暗等待 从 NVS 恢复
     Preferences pf;
     if (pf.begin("ui", false)) {
       uint8_t v = pf.getUChar("vol", 55);
       uint8_t s = pf.getUChar("clk", 0);
+      uint8_t b = pf.getUChar("bl",  BL_DEFAULT);
+      uint8_t d = pf.getUChar("dim", 3);
       pf.end();
       if (v <= 100) spkSetVol(v);
       if (s < CLK_STYLE_N) clkStyle = s;
-      Serial.printf("[vol] 恢复 %u%%   [ui] 表盘 %s\n",
-                    (unsigned)v, CLK_STYLE_NAME[clkStyle]);
+      if (b >= 5 && b <= 100) blBright = b;
+      if (d < DIM_N) blDimIdx = d;
+      blSet(blBright);                 // lcdInit 里先按 35% 亮了，这里换成用户设定值
+      Serial.printf("[vol] 恢复 %u%%   [ui] 表盘 %s   亮度 %u%%  调暗 %us\n",
+                    (unsigned)v, CLK_STYLE_NAME[clkStyle],
+                    (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx]);
     }
   }
+  blActMs = millis();                  // 开机这段不算"无人操作"，别刚亮就暗
   pinMode(PIN_BTN_A, INPUT_PULLUP);   // 两个轻触开关：另一端接 GND
   pinMode(PIN_BTN_B, INPUT_PULLUP);
   delay(5);
@@ -3148,6 +3307,7 @@ void loop() {
   uint32_t tLoop0 = micros();     // 非 GIF 部分耗时起点（统计帧间隔抖动到底出在哪）
   handleSerial();
   handleButtons();
+  blTick();                       // 自动调暗：无人操作满 N 秒就把背光压到设定值的 30%
 
   // ★★ 放音乐时归还 GIF 帧缓冲：HTTP 任务只置 gifWantFree（见 gif_store.h），
   //   真正的 free 在这里做 —— 主循环和 gifTick 是同一个线程，天然不会撞车。
@@ -3331,15 +3491,22 @@ void loop() {
       if (++lowCnt >= 3 && vDir <= 0) enterLowBatSleep(bat.v);
     } else if (bat.v < 3.35f) {
       lowCnt = 0;
-      if (blPct > 12) { blSet(12); Serial.println("[bat] low -> dim 12%"); }
-    } else if (blPct < BL_DEFAULT && bat.v > 3.50f) {
+      if (!blLowBat) {                 // 只在刚进低压时降一次，别每轮刷串口
+        blLowBat = true;
+        blDimmed = false;
+        blSet(12);
+        Serial.println("[bat] low -> dim 12%");
+      }
+    } else if (blLowBat && bat.v > 3.50f) {
       lowCnt = 0;
-      blSet(BL_DEFAULT);
+      blLowBat = false;
+      blSet(blBright);                 // 回**用户设定**亮度，不是写死 35%
     } else {
       lowCnt = 0;
     }
-  } else if (bat.state == BAT_CHG && blPct < BL_DEFAULT) {
-    blSet(BL_DEFAULT);                 // 插上充电就恢复亮度
+  } else if (bat.state == BAT_CHG && blLowBat) {
+    blLowBat = false;
+    blSet(blBright);                   // 插上充电就恢复亮度
   }
 
   // 电池页重画：充电时 1 秒（脉冲闪），放电时 30 秒（倒计时走字，省电）
@@ -3379,6 +3546,15 @@ void loop() {
     if (pf.begin("ui", false)) { pf.putUChar("clk", clkStyle); pf.end(); }
     if (!quietLog) Serial.printf("[ui] 表盘存 NVS = %u (%s)\n",
                                  (unsigned)clkStyle, CLK_STYLE_NAME[clkStyle]);
+  }
+
+  // 亮度 / 调暗等待也攒 3 秒再写：长按连发一秒能改十几档，别把 flash 写穿
+  if (blDirty && millis() - blSaveMs > 3000UL) {
+    blDirty = false;
+    Preferences pf;
+    if (pf.begin("ui", false)) { pf.putUChar("bl", blBright); pf.putUChar("dim", blDimIdx); pf.end(); }
+    if (!quietLog) Serial.printf("[ui] 亮度存 NVS = %u%% / %us\n",
+                                 (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx]);
   }
 
   // 天气：成功则 10 分钟一次，失败 60 秒后重试
