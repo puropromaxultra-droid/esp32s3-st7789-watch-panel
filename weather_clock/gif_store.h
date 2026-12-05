@@ -102,6 +102,11 @@ static uint8_t    albumN   = 0;
 static uint8_t    albumIdx = 0;
 static uint32_t   albumEnd = 0;      // 已用到的末地址（下一条从这里往上追加）
 
+// ★ 手机网页往 U5 里写了一条新内容之后置位，主循环看到就重新扫描索引 + 重载。
+//   为什么不直接在 HTTP 任务里重载：gifLoad/gifSelect 会 malloc、会读 U5、
+//   还会改 gifFrame 这些主循环正在用的状态 —— 必须回到主循环里做。
+static volatile bool albDirty = false;
+
 static inline uint32_t albAlign64k(uint32_t v) { return (v + 0xFFFFUL) & ~0xFFFFUL; }
 
 // 读 off 处的 blob 头，填一条。不是 GIFB 返回 false。
@@ -239,6 +244,14 @@ static uint32_t gifMaxFrameAll() {
   return need;
 }
 
+// ★★ 放音乐时要归还 40KB 帧缓冲，但**绝不能在 HTTP 任务里直接 gifFree()**：
+//   gifTick() 跑在 core1 的主循环里，正在用它解帧；HTTP 任务在另一核 free 掉
+//   就是野指针。实测每次 /start 都崩：
+//     Guru Meditation Error: Core 1 panic'ed (LoadProhibited)
+//     Backtrace: 0x4200a802 → loop() → gifTick()
+//   所以 HTTP 只置这个标志，真正的 free 由主循环做（同一线程，天然无竞态）。
+static volatile bool gifWantFree = false;
+
 static void gifFree() {
   if (gif.buf) { heap_caps_free(gif.buf); gif.buf = nullptr; }
   gif.bufCap = 0;
@@ -283,9 +296,13 @@ static bool gifLoadAt(uint32_t base) {
     return false;
   }
   gif.raw = (ver >= 2);
-  if (gif.raw && (gif.frames != 1 || gif.dataBytes != (uint32_t)gif.w * gif.h * 2)) {
-    Serial.printf("[gif] ver2 只支持单帧原色 frames=%u data=%lu\n",
-                  (unsigned)gif.frames, (unsigned long)gif.dataBytes);
+  // ★ ver2 = 原色帧（整帧 RGB565 大端，读进 fb 就能推屏）。
+  //   单帧时是"静态照片"，多帧时是"颜色一个都不丢的动图" —— 每帧固定 112.5KB，
+  //   所以能放几帧完全看 U5 内容区还剩多少（手机端自己算，超了就砍帧）。
+  if (gif.raw && gif.dataBytes != (uint32_t)gif.frames * gif.w * gif.h * 2) {
+    Serial.printf("[gif] ver2 长度不对 frames=%u data=%lu（应 %lu）\n",
+                  (unsigned)gif.frames, (unsigned long)gif.dataBytes,
+                  (unsigned long)((uint32_t)gif.frames * gif.w * gif.h * 2));
     gif.raw = false;
     return false;
   }
@@ -335,19 +352,40 @@ static bool gifLoadAt(uint32_t base) {
   //   只有新条目的帧更大时才真去申请 —— 申请前先释放旧的，避免同时占两份。
   // ★ 申请尺寸取 max(need, wantCap)：wantCap 是 setup 里按全专辑最大帧算好的预留值，
   //   这样"某一条帧特别大"不会把整条播放卡死（拿不到预留就退回只保证这一条）。
+  // ★★ 2026-11-28 修必现 bug：复用判据原来用 max(need, wantCap)，
+  //   结果「手上那块明明够放这一条」也要 free 重申请。
+  //   实测：legacy 手上 37872 B，切 HnVideoE（最大帧 40804）时要求 40804，
+  //   先把 37872 扔掉、再要 40804 → maxblk 只有 38900 拿不到 → 切换必失败，
+  //   而且每切一次都把堆搅碎一层（60K/39K 一路掉到 22K/10K）。
+  //   现在：① 只看这一条实际需要的 need；② 先申请新的，成功后才释放旧的，
+  //   拿不到就留着旧块原样返回失败 —— 绝不为了凑预留值把自己手里的块弄丢。
   uint32_t want = (need > gif.wantCap) ? need : gif.wantCap;
-  if (!gif.buf || gif.bufCap < want) {
-    gifFree();
-    gif.buf = (uint8_t *)heap_caps_malloc(want, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!gif.buf && want > need) {
-      gif.buf = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (gif.buf) want = need;
+  if (!gif.buf || gif.bufCap < need) {
+    uint32_t got = want;
+    uint8_t *nb = (uint8_t *)heap_caps_malloc(want, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!nb && want > need) {
+      nb  = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      got = need;
     }
-    if (!gif.buf) {
-      Serial.printf("[gif] 分配 %lu 字节失败（堆不够）\n", (unsigned long)need);
+    if (nb) {
+      if (gif.buf) heap_caps_free(gif.buf);      // ★ 拿到新的才释放旧的
+      gif.buf    = nb;
+      gif.bufCap = got;
+    } else if (!gif.buf) {
+      Serial.printf("[gif] 分配 %lu 字节失败（heap %uK maxblk %uK）\n",
+                    (unsigned long)need,
+                    (unsigned)(ESP.getFreeHeap() / 1024),
+                    (unsigned)(ESP.getMaxAllocHeap() / 1024));
+      return false;
+    } else {
+      // 有旧块但不够放这条：继续用会越界，只能拒绝切换 —— 但旧块留在手上，画面不丢
+      Serial.printf("[gif] 这条要 %lu B 帧，手上只 %lu B 且申请不到"
+                    "（heap %uK maxblk %uK）\n",
+                    (unsigned long)need, (unsigned long)gif.bufCap,
+                    (unsigned)(ESP.getFreeHeap() / 1024),
+                    (unsigned)(ESP.getMaxAllocHeap() / 1024));
       return false;
     }
-    gif.bufCap = want;
   }
   gif.needCap = need;
   gif.ok      = true;

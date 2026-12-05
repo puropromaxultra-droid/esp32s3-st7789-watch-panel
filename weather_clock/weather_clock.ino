@@ -637,31 +637,33 @@ static bool httpGet(const char *host, const char *path, String &body, uint32_t b
       if (!quietLog) Serial.printf("[http] %s abort by key %lums\n", host, millis() - t0);
       return false;
     }
-    String l = cli.readStringUntil('\n');
-    l.trim();
-    if (!l.length()) break;                        // 空行 = 头结束
-    if (l.startsWith("Transfer-Encoding") && l.indexOf("chunked") >= 0) chunked = true;
-    else if (l.startsWith("Content-Length")) clen = l.substring(15).toInt();
+    // ★ 用固定 char 缓冲读行，不用 String：每个请求 10~15 行头，
+    //   每行一个 String 就是十几次 malloc/free，天天空转的碎片全堆在这块没有 PSRAM 的堆上。
+    //   解析只用开头十几字节（Transfer-Encoding / Content-Length），96 字节足够。
+    char hl[96];
+    if (wsLine(cli, hl, sizeof(hl), (uint32_t)imax(1, left())) <= 0) break;   // 空行 = 头结束
+    if (!strncmp(hl, "Transfer-Encoding", 17) && strstr(hl, "chunked")) chunked = true;
+    else if (!strncmp(hl, "Content-Length", 14)) clen = strtol(hl + 15, nullptr, 10);
   }
 
   // 4) 响应体（共用同一个总预算，不再续命 —— 续命就等于没有上限）
   body = "";
   body.reserve(1800);
   if (chunked) {
+    char sb[24];                       // 块长度行："1a3\r\n"，24 字节够
     while (left() > 0 && body.length() < 6000) {
-      String sz = cli.readStringUntil('\n');
-      sz.trim();
-      if (!sz.length()) { if (!cli.connected()) break; else continue; }
-      int sc = sz.indexOf(';');
-      if (sc >= 0) sz = sz.substring(0, sc);
-      long n = strtol(sz.c_str(), nullptr, 16);
+      wsLine(cli, sb, sizeof(sb), 800);
+      if (!sb[0]) { if (!cli.connected()) break; else continue; }
+      char *semi = strchr(sb, ';');
+      if (semi) *semi = 0;
+      long n = strtol(sb, nullptr, 16);
       if (n <= 0) break;
       while (n-- > 0) {
         int ch = cli.read();
         if (ch < 0) break;
         body += (char)ch;
       }
-      cli.readStringUntil('\n');
+      wsLine(cli, sb, sizeof(sb), 300);   // 块尾的 CRLF
     }
   } else {
     uint32_t lastPump = 0;
@@ -886,71 +888,246 @@ static void drawIconMini(int type, int cx, int cy) {
   }
 }
 
+// ---------------- 电池状态（提前声明） ----------------
+// ★ 这三样必须放在「界面」之前：drawClock 里 SPLIT 主题要读 bat.pct 画电量条，
+//   而绘制代码在 960 行左右，比电池那一节（1450 行）早。放下面就会「未声明」。
+//   具体的采样 / 估算函数仍留在后面那节，这里只有数据。
+enum { BAT_DSG = 0, BAT_CHG, BAT_FULL };
+
+struct BatInfo {
+  float v;        // 电池电压 V
+  int   pct;      // 0~100
+  int   state;
+  int   mins;     // 距充满 / 距用尽，分钟
+  bool  chrgLow;
+  bool  valid;
+};
+static BatInfo bat = { 0, 0, BAT_DSG, -1, false, false };
+
 // ---------------- 界面 ----------------
 static const char *WD[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+
+// ---------------- 时钟页：四套「整页主题」 ----------------
+// ★ 原来是「只换中间 62px 的表盘」，用户要的是整页换风格，所以样式升级成主题：
+//   每套主题的 顶部信息条 / 时间区 / 天气区 都不同，切一次能看出是换了一整套。
+//
+//   ★★ 局部刷新的铁律：drawClock() 只负责它自己 fillRect 的那一块，且必须能
+//      在不知道旧内容的前提下完整重画（先铺底再写）。loop 里每秒只调 drawClock()，
+//      日期条和天气区是静态的，只在切页 / 换主题 / 跨天时重画。
+//      所以每套主题的三块区域**必须互不重叠**，边界写在下面的注释里：
+//
+//        主题        顶部条      时间区          天气区
+//        CLASSIC     0..43       44..105         112..236
+//        MINIMAL     0..43       56..155         180..236
+//        SPLIT       0..43       44..155         164..236
+//        FLIP        0..43       44..107         114..236
+#define CLK_STYLE_N 4
+static const char *CLK_STYLE_NAME[CLK_STYLE_N] = { "CLASSIC", "MINIMAL", "SPLIT", "FLIP" };
+static uint8_t  clkStyle      = 0;
+static bool     clkStyleDirty = false;      // 换过样式还没落 NVS
+static uint32_t clkStyleMs    = 0;          // 最后一次换样式的时刻（攒 3 秒再写，别写穿 flash）
+
 
 static bool nowTM(struct tm *t) {
   return getLocalTime(t, 0) && t->tm_year > 120;
 }
 
+// 顶部信息条：四种主题完全不同的排版（区域都是 0..43）
 static void drawHeader(const struct tm *t) {
-  fillRect(0, 6, W, 38, C_BG);          // 清到 y=43，连 OFFLINE 一起擦掉
-  text("WUHAN", 14, 10, C_CYAN, 2);
-  if (t) {
-    char d[20];
-    snprintf(d, sizeof(d), "%02d-%02d %s", t->tm_mon + 1, t->tm_mday, WD[t->tm_wday]);
-    text(d, W - 14 - textW(d, 2), 10, C_WHITE, 2);
-  } else {
-    const char *d = "--  NTP";
-    text(d, W - 14 - textW(d, 2), 10, C_GRAY, 2);
-  }
-  hline(14, W - 14, 32, C_LINE);
-  if (WiFi.status() != WL_CONNECTED) {
-    text("OFFLINE", 14, 36, C_RED, 1);
+  fillRect(0, 0, W, 44, C_BG);          // 整条清掉：连 OFFLINE 一起擦
+  char d[20];
+  if (t) snprintf(d, sizeof(d), "%02d-%02d %s", t->tm_mon + 1, t->tm_mday, WD[t->tm_wday]);
+  else   strcpy(d, "--  NTP");
+  bool up = (WiFi.status() == WL_CONNECTED);
+
+  switch (clkStyle) {
+    case 0:                             // CLASSIC：左城市 / 右日期 / 一条分割线
+      text("WUHAN", 14, 10, C_CYAN, 2);
+      text(d, W - 14 - textW(d, 2), 10, t ? C_WHITE : C_GRAY, 2);
+      hline(14, W - 14, 32, C_LINE);
+      if (!up) text("OFFLINE", 14, 36, C_RED, 1);
+      break;
+
+    case 1:                             // MINIMAL：只有一行居中日期 + 一枚在线点
+      textC(d, 14, t ? C_GRAY : C_GRAY2, 2);
+      disc(W / 2 + textW(d, 2) / 2 + 14, 20, 3, up ? C_GREEN : C_RED);
+      break;
+
+    case 2:                             // SPLIT：两端小字，没有分割线
+      text("WUHAN", 14, 16, C_CYAN, 1);
+      text(d, W - 14 - textW(d, 1), 16, t ? C_WHITE : C_GRAY, 1);
+      if (!up) textC("OFFLINE", 32, C_RED, 1);
+      break;
+
+    default:                            // FLIP：日期居中在上，城市小字在下
+      textC(d, 8, t ? C_WHITE : C_GRAY, 2);
+      textC(up ? "WUHAN" : "NO WIFI", 28, up ? C_GRAY2 : C_RED, 1);
+      break;
   }
 }
 
+// ---------------- 时钟页绘制（主题在「界面」那节定义） ----------------
+
+// 进度条：给个 0..1 的比例，画条带圆头的条。秒进度 / 电池电量都用它。
+static void progressBar(int x, int y, int w, int h, float f, uint16_t col) {
+  if (f < 0) f = 0;
+  if (f > 1) f = 1;
+  fillRect(x, y, w, h, C_TRACK);
+  int sw = (int)(w * f + 0.5f);
+  if (sw < h) sw = h;                     // 至少留一个圆头，否则秒数 0 时看不见
+  rrect(x, y, sw, h, h / 2, col);
+}
+
+// 时间区：每套主题自己铺底，区域见上方那张表（互不重叠）
 static void drawClock(const struct tm *t) {
-  fillRect(0, 44, W, 62, C_BG);              // 44..105
-  char hm[8];
-  if (t) snprintf(hm, sizeof(hm), "%02d:%02d", t->tm_hour, t->tm_min);
-  else   strcpy(hm, "--:--");
-  text(hm, (W - textW(hm, 7)) / 2, 48, t ? C_WHITE : C_GRAY2, 7);
+  char hm[10], hh[4], mm[4];
+  if (t) {
+    snprintf(hm, sizeof(hm), "%02d:%02d", t->tm_hour, t->tm_min);
+    snprintf(hh, sizeof(hh), "%02d", t->tm_hour);
+    snprintf(mm, sizeof(mm), "%02d", t->tm_min);
+  } else {
+    strcpy(hm, "--:--"); strcpy(hh, "--"); strcpy(mm, "--");
+  }
+  uint16_t cNum = t ? C_WHITE : C_GRAY2;
+  float secF = t ? t->tm_sec / 59.0f : 0.0f;
 
-  // 秒进度条
-  fillRect(20, 100, 200, 6, C_TRACK);
-  int sw = t ? (t->tm_sec * 200) / 59 : 0;
-  if (sw < 8) sw = 8;
-  rrect(20, 100, sw, 6, 3, C_CYAN);
+  switch (clkStyle) {
+    case 0:                                   // CLASSIC：sc7 大数字 + 青秒条
+      fillRect(0, 44, W, 62, C_BG);
+      text(hm, (W - textW(hm, 7)) / 2, 48, cNum, 7);
+      progressBar(20, 100, 200, 6, secF, C_CYAN);
+      break;
+
+    case 1:                                   // MINIMAL：sc8 顶到边 + 极细白秒条
+      fillRect(0, 56, W, 100, C_BG);
+      text(hm, (W - textW(hm, 8)) / 2, 66, cNum, 8);
+      progressBar(40, 148, 160, 4, secF, C_WHITE);
+      break;
+
+    case 2: {                                 // SPLIT：时分分列 + 电量条 + 秒数字
+      fillRect(0, 44, W, 112, C_BG);
+      text(hh, 14, 48, cNum, 7);
+      text(mm, W - 14 - textW(mm, 7), 48, cNum, 7);
+      disc(120, 66, 5, C_CYAN);
+      disc(120, 90, 5, C_CYAN);
+
+      // 电量（原来这里是「今天过了多少」的橙条）：颜色随余量走
+      char     bl[16];
+      uint16_t bc;
+      uint8_t  bp;
+      if (bat.valid) {
+        bp = (uint8_t)(bat.pct < 0 ? 0 : (bat.pct > 100 ? 100 : bat.pct));
+        bc = (bp <= 20) ? C_RED : (bp <= 40 ? C_ORG : C_GREEN);
+        snprintf(bl, sizeof(bl), "BAT %u%%", (unsigned)bp);
+      } else {
+        bp = 0;
+        bc = C_GRAY2;
+        snprintf(bl, sizeof(bl), "BAT --");
+      }
+      text(bl, 14, 106, bc, 1);
+      progressBar(14, 118, W - 28, 5, bp / 100.0f, bc);
+
+      // 秒（原来是 2px 细条）：左边标 SEC，右边两位数
+      char ss[4];
+      if (t) snprintf(ss, sizeof(ss), "%02d", t->tm_sec);
+      else   strcpy(ss, "--");
+      text("SEC", 14, 137, C_GRAY2, 1);
+      text(ss, W - 14 - textW(ss, 3), 130, t ? C_CYAN : C_GRAY2, 3);
+      break;
+    }
+
+    default: {                                // FLIP：两张翻页卡 + 绿秒条
+      fillRect(0, 44, W, 64, C_BG);
+      rrect(12, 46, 104, 52, 10, C_CARD);
+      rrect(124, 46, 104, 52, 10, C_CARD);
+      text(hh, 12 + (104 - textW(hh, 6)) / 2, 51, cNum, 6);
+      text(mm, 124 + (104 - textW(mm, 6)) / 2, 51, cNum, 6);
+      fillRect(117, 58, 6, 6, C_CYAN);
+      fillRect(117, 76, 6, 6, C_CYAN);
+      progressBar(12, 100, 216, 4, secF, C_GREEN);
+      break;
+    }
+  }
 }
 
+// 天气区：四套主题各画各的（区域见上方那张表）
 static void drawWeatherCard() {
-  rrect(10, 112, 220, 124, 14, C_CARD);
+  int type = wx.ok ? iconType(wx.code) : 0;
+
   if (!wx.ok) {
-    textC("NO WEATHER", 150, C_GRAY, 2);
-    textC(WiFi.status() == WL_CONNECTED ? "retrying..." : "no wifi", 180, C_GRAY2, 1);
+    if (clkStyle == 0) {
+      rrect(10, 112, 220, 124, 14, C_CARD);
+      textC("NO WEATHER", 150, C_GRAY, 2);
+      textC(WiFi.status() == WL_CONNECTED ? "retrying..." : "no wifi", 180, C_GRAY2, 1);
+    } else {
+      textC("NO WEATHER", 190, C_GRAY, 2);
+      textC(WiFi.status() == WL_CONNECTED ? "retrying..." : "no wifi", 212, C_GRAY2, 1);
+    }
     return;
   }
-  int type = iconType(wx.code);
-  drawIcon(type, 54, 160);
-  text(wxText(type), 54 - textW(wxText(type), 2) / 2, 202, C_GRAY, 2);
 
-  // 大温度
-  char tb[8];
-  int ti = (int)lroundf(wx.temp);
-  snprintf(tb, sizeof(tb), "%d", ti);
-  text(tb, 100, 126, C_WHITE, 6);
-  int tw = textW(tb, 6);
-  disc(100 + tw + 8, 134, 4, C_WHITE);        // 度数点
-  text("C", 100 + tw + 16, 134, C_WHITE, 3);
+  char tb[8], buf[30];
+  snprintf(tb, sizeof(tb), "%d", (int)lroundf(wx.temp));
 
-  char buf[24];
-  snprintf(buf, sizeof(buf), "HUM %d%%", (int)lroundf(wx.hum));
-  text(buf, 100, 174, C_CYAN, 2);
-  snprintf(buf, sizeof(buf), "WIND %dkm/h", (int)lroundf(wx.wind));
-  text(buf, 100, 196, C_GREEN, 2);
-  snprintf(buf, sizeof(buf), "H%d  L%d", (int)lroundf(wx.tmax), (int)lroundf(wx.tmin));
-  text(buf, 100, 218, C_ORG, 1);
+  if (clkStyle == 0) {                        // CLASSIC：整块大卡片
+    rrect(10, 112, 220, 124, 14, C_CARD);
+    drawIcon(type, 54, 160);
+    text(wxText(type), 54 - textW(wxText(type), 2) / 2, 202, C_GRAY, 2);
+
+    uint8_t tsc = (strlen(tb) > 2) ? 5 : 6;  // 零下两位数（-10）缩一号，否则 C 会被顶出卡片
+    text(tb, 100, tsc == 6 ? 126 : 132, C_WHITE, tsc);
+    int tw = textW(tb, tsc);
+    disc(100 + tw + 8, 134, 4, C_WHITE);      // 度数点
+    text("C", 100 + tw + 16, 134, C_WHITE, 3);
+
+    snprintf(buf, sizeof(buf), "HUM %d%%", (int)lroundf(wx.hum));
+    text(buf, 100, 174, C_CYAN, 2);
+    snprintf(buf, sizeof(buf), "WIND %dkm/h", (int)lroundf(wx.wind));
+    text(buf, 100, 196, C_GREEN, 2);
+    snprintf(buf, sizeof(buf), "H%d  L%d", (int)lroundf(wx.tmax), (int)lroundf(wx.tmin));
+    text(buf, 100, 218, C_ORG, 1);
+
+  } else if (clkStyle == 1) {                 // MINIMAL：两行居中文字，连卡片都不画
+    snprintf(buf, sizeof(buf), "%dC   HUM %d%%", (int)lroundf(wx.temp), (int)lroundf(wx.hum));
+    textC(buf, 186, C_WHITE, 2);
+    snprintf(buf, sizeof(buf), "WIND %dkm/h  %s  H%d L%d", (int)lroundf(wx.wind), wxText(type),
+             (int)lroundf(wx.tmax), (int)lroundf(wx.tmin));
+    textC(buf, 214, C_GRAY, 1);
+
+  } else if (clkStyle == 2) {                 // SPLIT：三栏数据 + 两条竖线
+    static const int   cx[3] = { 40, 120, 200 };
+    static const char *lb[3] = { "TEMP", "HUM", "WIND" };
+    const uint16_t     vc[3] = { C_WHITE, C_CYAN, C_GREEN };
+    char v[3][8];
+    snprintf(v[0], sizeof(v[0]), "%d", (int)lroundf(wx.temp));
+    snprintf(v[1], sizeof(v[1]), "%d%%", (int)lroundf(wx.hum));
+    snprintf(v[2], sizeof(v[2]), "%d", (int)lroundf(wx.wind));
+    fillRect(80, 172, 1, 54, C_LINE);
+    fillRect(160, 172, 1, 54, C_LINE);
+    for (int i = 0; i < 3; i++) {
+      text(v[i],  cx[i] - textW(v[i], 3) / 2,  176, vc[i], 3);
+      text(lb[i], cx[i] - textW(lb[i], 1) / 2, 208, C_GRAY2, 1);
+    }
+    snprintf(buf, sizeof(buf), "%s   H%d  L%d", wxText(type),
+             (int)lroundf(wx.tmax), (int)lroundf(wx.tmin));
+    textC(buf, 226, C_ORG, 1);
+
+  } else {                                    // FLIP：一条窄卡 + 两行数据 + 底部一行
+    rrect(12, 114, 216, 56, 10, C_CARD);
+    drawIconMini(type, 40, 142);
+    uint8_t tsc = (strlen(tb) > 2) ? 3 : 4;   // -10 这种三位数缩一号，别顶到右边的数据
+    text(tb, 76, tsc == 4 ? 122 : 128, C_WHITE, tsc);
+    int tw = textW(tb, tsc);
+    disc(76 + tw + 6, 128, 3, C_WHITE);
+    text("C", 76 + tw + 12, 128, C_WHITE, 2);
+    snprintf(buf, sizeof(buf), "HUM %d%%", (int)lroundf(wx.hum));
+    text(buf, 162, 130, C_CYAN, 1);
+    snprintf(buf, sizeof(buf), "WIND %d", (int)lroundf(wx.wind));
+    text(buf, 162, 150, C_GREEN, 1);
+    snprintf(buf, sizeof(buf), "%s   H%d  L%d", wxText(type),
+             (int)lroundf(wx.tmax), (int)lroundf(wx.tmin));
+    textC(buf, 196, C_GRAY, 2);
+  }
 }
 
 static void drawPageTag(const char *title) {
@@ -1326,17 +1503,7 @@ static void drawMusicPage() {
 #define LOAD_MA   210.0f    // 整机平均放电电流（屏+背光+WiFi，估）
 #define VBAT_K    1.022f    // 校准：万用表 4.21V vs 读数 4.12V（ADC 高阻源偏低约 2%）
 
-enum { BAT_DSG = 0, BAT_CHG, BAT_FULL };
-
-struct BatInfo {
-  float v;        // 电池电压 V
-  int   pct;      // 0~100
-  int   state;
-  int   mins;     // 距充满 / 距用尽，分钟
-  bool  chrgLow;
-  bool  valid;
-};
-static BatInfo bat = { 0, 0, BAT_DSG, -1, false, false };
+// ★ enum / BatInfo / bat 已经在「界面」小节之前声明了（drawClock 要用），这里不重复。
 
 // ★ 实测 U3.7(CHRG) 到 IO2 之间不通：充电中读到的也是 HIGH。
 //   兜底：用 10 分钟窗口的电压趋势判断在充还是在放（充电必升、放电必降）。
@@ -1520,44 +1687,114 @@ static void drawBatPage() {
 }
 
 // 页 7：运行状态
-static void drawSysPage() {
-  drawPageTag("SYSTEM");
+// ★ 这页是"仪表盘"：秒表每秒跳，堆 / 温度 / 电量也在变，不刷就停在进入那一刻。
+//   但整屏 115KB 推一次要 11.5ms，1Hz 整屏推会看到微微一闪 —— 所以按位掩码
+//   只重画变的那几行：每行先把 band 铺回底色（旧值位数更多时会留残影），再写新值。
+#define SYS_WIFI 0x01
+#define SYS_IP   0x02
+#define SYS_HEAP 0x04
+#define SYS_CHIP 0x08
+#define SYS_UP   0x10
+#define SYS_FLAG 0x20
+#define SYS_FLIP 0x40
+#define SYS_BAT  0x80
+#define SYS_ALL  0xFF
+
+static void drawSysPage(uint8_t mask = SYS_ALL) {
   char b[40];
-  int y = 44;
   bool up = (WiFi.status() == WL_CONNECTED);
-  snprintf(b, sizeof(b), "WIFI  %d dBm", up ? (int)WiFi.RSSI() : 0);
-  text(b, 14, y, up ? C_GREEN : C_RED, 2); y += 22;
-  snprintf(b, sizeof(b), "IP    %s", up ? WiFi.localIP().toString().c_str() : "offline");
-  text(b, 14, y, C_WHITE, 1); y += 20;
-  snprintf(b, sizeof(b), "HEAP  %uK  PSRAM %uK", (unsigned)(ESP.getFreeHeap() / 1024),
-           (unsigned)(ESP.getFreePsram() / 1024));
-  text(b, 14, y, C_WHITE, 1); y += 20;
-  snprintf(b, sizeof(b), "CHIP  %d C   SPI %uMHz", (int)temperatureRead(),
-           (unsigned)(spiHzNow / 1000000));
-  text(b, 14, y, C_WHITE, 1); y += 20;
-  uint32_t s = millis() / 1000;
-  snprintf(b, sizeof(b), "UP    %02u:%02u:%02u", (unsigned)(s / 3600), (unsigned)((s / 60) % 60), (unsigned)(s % 60));
-  text(b, 14, y, C_WHITE, 2); y += 22;
-  snprintf(b, sizeof(b), "WX %s  GIF %dF  MUS %s", wx.ok ? "ok" : "--", gif.ok ? gif.frames : 0,
-           mus.stream ? (mus.paused ? "PAUSE" : "PLAY") : "IDLE");
-  text(b, 14, y, C_CYAN, 1);
-  y += 16;
-  // 翻页时延：上一次 / 历史最差，单位 ms。>80ms 就是"按一下要等一下"了。
-  snprintf(b, sizeof(b), "FLIP  %lums  max %lums", (unsigned long)flipLastMs,
-           (unsigned long)flipMaxMs);
-  text(b, 14, y, flipMaxMs > 80 ? C_ORG : C_GREEN, 1);
-  y += 16;
-  if (bat.valid) {
-    snprintf(b, sizeof(b), "BAT   %d%%  %.2fV  %s", bat.pct, bat.v,
-             bat.state == BAT_CHG ? "CHG" : bat.state == BAT_FULL ? "FULL" : "DSG");
-  } else {
-    snprintf(b, sizeof(b), "BAT   --  adc no signal");
+  if (mask == SYS_ALL) drawPageTag("SYSTEM");
+
+  int y = 44;
+  if (mask & SYS_WIFI) {
+    fillRect(0, y, W, 16, C_BG);                 // 大字，band 给 16
+    snprintf(b, sizeof(b), "WIFI  %d dBm", up ? (int)WiFi.RSSI() : 0);
+    text(b, 14, y, up ? C_GREEN : C_RED, 2);
   }
-  text(b, 14, y, bat.state == BAT_DSG ? C_ORG : C_GREEN, 1);
+  y += 22;
+
+  if (mask & SYS_IP) {
+    fillRect(0, y, W, 10, C_BG);
+    snprintf(b, sizeof(b), "IP    %s", up ? WiFi.localIP().toString().c_str() : "offline");
+    text(b, 14, y, C_WHITE, 1);
+  }
+  y += 20;
+
+  // ★ 原来的 PSRAM 这板永远 0（N8 无 PSRAM），换成真正卡人的那个数：
+  //   maxblk = 堆里最大连续块。它 < 30KB 时，任何"一次申请 30KB"的改动都会失败。
+  if (mask & SYS_HEAP) {
+    fillRect(0, y, W, 10, C_BG);
+    snprintf(b, sizeof(b), "HEAP  %uK  MAX %uK", (unsigned)(ESP.getFreeHeap() / 1024),
+             (unsigned)(ESP.getMaxAllocHeap() / 1024));
+    text(b, 14, y, C_WHITE, 1);
+  }
+  y += 20;
+
+  if (mask & SYS_CHIP) {
+    fillRect(0, y, W, 10, C_BG);
+    snprintf(b, sizeof(b), "CHIP  %d C   SPI %uMHz", (int)temperatureRead(),
+             (unsigned)(spiHzNow / 1000000));
+    text(b, 14, y, C_WHITE, 1);
+  }
+  y += 20;
+
+  if (mask & SYS_UP) {
+    fillRect(0, y, W, 16, C_BG);
+    uint32_t s = millis() / 1000;
+    snprintf(b, sizeof(b), "UP    %02u:%02u:%02u", (unsigned)(s / 3600), (unsigned)((s / 60) % 60), (unsigned)(s % 60));
+    text(b, 14, y, C_WHITE, 2);
+  }
+  y += 22;
+
+  if (mask & SYS_FLAG) {
+    fillRect(0, y, W, 10, C_BG);
+    snprintf(b, sizeof(b), "WX %s  GIF %dF  MUS %s", wx.ok ? "ok" : "--", gif.ok ? gif.frames : 0,
+             mus.stream ? (mus.paused ? "PAUSE" : "PLAY") : "IDLE");
+    text(b, 14, y, C_CYAN, 1);
+  }
+  y += 16;
+
+  // 翻页时延：上一次 / 历史最差，单位 ms。>80ms 就是"按一下要等一下"了。
+  if (mask & SYS_FLIP) {
+    fillRect(0, y, W, 10, C_BG);
+    snprintf(b, sizeof(b), "FLIP  %lums  max %lums", (unsigned long)flipLastMs,
+             (unsigned long)flipMaxMs);
+    text(b, 14, y, flipMaxMs > 80 ? C_ORG : C_GREEN, 1);
+  }
+  y += 16;
+
+  if (mask & SYS_BAT) {
+    fillRect(0, y, W, 10, C_BG);
+    if (bat.valid) {
+      snprintf(b, sizeof(b), "BAT   %d%%  %.2fV  %s", bat.pct, bat.v,
+               bat.state == BAT_CHG ? "CHG" : bat.state == BAT_FULL ? "FULL" : "DSG");
+    } else {
+      snprintf(b, sizeof(b), "BAT   --  adc no signal");
+    }
+    text(b, 14, y, bat.state == BAT_DSG ? C_ORG : C_GREEN, 1);
+  }
+
+  if (mask != SYS_ALL) return;                   // 下面两行是固定装饰，只随整页画
 
   hline(14, W - 14, 196, C_LINE);
   text("A:PREV  B:NEXT", 14, 204, C_GRAY2, 1);
-  text("long press = HOME", 14, 218, C_GRAY2, 1);
+  text("A+B: WX / HOME", 14, 218, C_GRAY2, 1);
+}
+
+// 第七页实时刷新。分两档，别一锅炖：
+//   1s  → 只有秒表（肉眼能看出停）；5s → WiFi 信号、堆、温度、状态字、翻页时延、电量。
+// 局部重画一行 ≈ 240×10×2 = 4.8KB，比整屏 115KB 省 24 倍，屏上也不会闪。
+static void sysTick() {
+  static uint32_t fastMs = 0, slowMs = 0;
+  uint32_t now = millis();
+  if (now - fastMs >= 1000UL) {
+    fastMs = now;
+    drawSysPage(SYS_UP);
+  }
+  if (now - slowMs >= 5000UL) {
+    slowMs = now;
+    drawSysPage(SYS_WIFI | SYS_HEAP | SYS_CHIP | SYS_FLAG | SYS_FLIP | SYS_BAT);
+  }
 }
 
 // ---------------- GIF 播放 ----------------
@@ -1572,6 +1809,9 @@ static uint32_t gifSkipCnt = 0;       // 渲染追不上目标帧率、被迫丢
 static uint32_t gifGapPrevUs = 0;     // 上一帧的起点
 static uint16_t gifLateCnt = 0;       // 间隔超过目标 +5ms 的帧数（肉眼可见的顿）
 static uint32_t gifGapMaxUs = 0;      // 本统计窗口内最大帧间隔（查"跳动"用）
+// 分段最大值：帧间隔抖动到底出在「U5 读+解压」还是「SPI 推屏」，还是干脆不在 gifTick 里。
+// 平均值看不出来（波动 800us），必须看单个最坏值。
+static uint32_t gifDecMaxUs = 0, gifPushMaxUs = 0, gifIdleMaxUs = 0;
 
 // ★ 帧率上限。GIF 文件自带的 delay 通常是 60~100ms（10~16fps），
 //   不改它，SPI 提多快都白搭 —— 因为大部分时间在干等。
@@ -1635,30 +1875,16 @@ static void gifHudDraw() {
 // 16 行 = 7680 字节一批：writeBytes 调用次数少一点，也不会卡住其它任务太久
 #define GIF_ROWS 16
 
-static void drawGifFrame(uint16_t f) {
-  uint32_t t0 = micros();
-
-  if (gif.raw) {
-    // ---- 0) 原色单帧（blob ver2）：115200 字节整帧直接读进 fb ----
-    //   blob 里存的就是「高字节在前」的 RGB565，和 fb 的预交换格式一模一样，
-    //   所以只搬字节：不解码、不换序，一个像素都没损失。
-    //   代价是 112.5KB/帧 —— 只有静态图这么干，动图还是走 RLE。
-    uint32_t len = gif.off[1] - gif.off[0];
-    uint32_t cap = (uint32_t)W * H * 2;
-    if (len > cap) len = cap;
-    u5readRaw(gif.base + gif.dataOff + gif.off[f], (uint8_t *)fb, len);
-    if (len < cap) memset((uint8_t *)fb + len, 0, cap - len);   // 短了补黑，绝不花屏
-  } else {
-  // ---- 1) U5 读整帧 RLE（HSPI 40MHz，约 9ms）→ 解压到 fb ----
-  // 解压内层改成 16 位整字写（bswap 成大端），比原来逐字节 *p++ 两次快约一倍。
-  uint32_t flen = gifLoadFrame(f);
-  const uint8_t *q  = gif.buf;
-  const uint8_t *qe = gif.buf + flen;
-  uint16_t *p    = fb;
-  uint16_t *pend = fb + (size_t)W * H;
-
-  // ★ 按 RLE 段整段填，段内不再逐像素判断 remain —— 内层退化成纯 store 循环，
-  //   115200 像素从 3.9ms 降到 1.2ms 左右。
+// ★ RLE 解压内核（单核/双核两条路径共用）。
+//   以前这段在 drawGifFrame 和 gpProducer 里各抄了一份 —— 改一处忘一处是必然的，
+//   而且两份的内层写法一旦不同，"单核正常、45fps 花屏"这种 bug 极难查。
+//   语义：从 q 解 n 个像素写进 dst（fb 按大端字节序存：高字节在前），返回消费到的源指针。
+//   纯函数、无静态状态 → 可以在两个核上同时跑。
+static inline const uint8_t *rleBlit(const uint8_t *q, const uint8_t *qe, uint16_t *dst, int n) {
+  uint16_t *p    = dst;
+  uint16_t *pend = dst + n;
+  // 按 RLE 段整段填，段内不再逐像素判断 remain —— 内层退化成纯 store 循环，
+  // 115200 像素从 3.9ms 降到 1.2ms 左右。
   while (p < pend) {
     uint32_t cnt, col;
     if (q + 4 > qe) {                       // 数据提前结束：余下补黑，绝不越界
@@ -1671,10 +1897,30 @@ static void drawGifFrame(uint16_t f) {
       if (cnt == 0) continue;               // 防御：0 长度会死循环
     }
     if (cnt > (uint32_t)(pend - p)) cnt = (uint32_t)(pend - p);
-    uint16_t be = (uint16_t)((col >> 8) | (col << 8));   // fb 按大端字节序存
+    uint16_t be = (uint16_t)((col >> 8) | (col << 8));
     uint16_t *pe = p + cnt;
     while (p < pe) *p++ = be;
   }
+  return q;
+}
+
+static void drawGifFrame(uint16_t f) {
+  uint32_t t0 = micros();
+
+  if (gif.raw) {
+    // ---- 0) 原色帧（blob ver2）：115200 字节整帧直接读进 fb ----
+    //   blob 里存的就是「高字节在前」的 RGB565，和 fb 的预交换格式一模一样，
+    //   所以只搬字节：不解码、不换序，一个像素都没损失。
+    //   ★ 单帧 = 静态照片；多帧 = 不降色的动图（每帧 112.5KB，读一帧约 25ms）。
+    uint32_t len = gif.off[f + 1] - gif.off[f];
+    uint32_t cap = (uint32_t)W * H * 2;
+    if (len > cap) len = cap;
+    u5readRaw(gif.base + gif.dataOff + gif.off[f], (uint8_t *)fb, len);
+    if (len < cap) memset((uint8_t *)fb + len, 0, cap - len);   // 短了补黑，绝不花屏
+  } else {
+  // ---- 1) U5 读整帧 RLE（HSPI 80MHz，约 5ms）→ 解压到 fb ----
+  uint32_t flen = gifLoadFrame(f);
+  rleBlit(gif.buf, gif.buf + flen, fb, W * H);
   }
   uint32_t t1 = micros();
   gifHudDraw();                     // 序号覆盖层（切换后 1.8 秒内），要赶在推屏之前
@@ -1706,6 +1952,8 @@ static void drawGifFrame(uint16_t f) {
 // 帧时间 = 慢的那一边（推屏 15ms），上限 66fps。
 // 缓冲只要 4 块 × 7680B = 30KB 内部 RAM，不需要第二个整帧缓冲。
 #define GP_ROWS   16
+// 注：4 块 = 30KB，但 loop 里的门槛是 gifCap() >= 45，这块板子实测从来达不到，
+// 所以实际上一直在跑单核串行（GIF 帧率约 30fps，够看）。别以为它在用流水线。
 #define GP_BLKS   4                          // 必须是 2 的幂（用 & 取模）
 // 试过 8 块（想让被复用的缓冲离得更远，避开 writeBytes 返回后的 FIFO 残留）：
 // 60KB 内部 RAM 直接分配失败 → 退回串行。4 块 30KB 是这块板能给的上限。
@@ -1740,24 +1988,8 @@ static void gpProducer(void *) {
       if (xSemaphoreTake(gpFree, pdMS_TO_TICKS(300)) != pdTRUE) break;
       if (!gpLive) { xSemaphoreGive(gpFree); break; }   // 拿到空位后才发现要收工，还回去
 
-      uint16_t *p    = gpBuf[k & (GP_BLKS - 1)];
-      uint16_t *pend = p + GP_ROWS * W;
-      while (p < pend) {
-        uint32_t cnt, col;
-        if (q + 4 > qe) {                    // 数据提前结束：余下补黑，绝不越界
-          cnt = (uint32_t)(pend - p);
-          col = 0;
-        } else {
-          cnt = (uint32_t)(q[0] | (q[1] << 8));
-          col = (uint16_t)(q[2] | (q[3] << 8));
-          q += 4;
-          if (cnt == 0) continue;            // 防御：0 长度会死循环
-        }
-        if (cnt > (uint32_t)(pend - p)) cnt = (uint32_t)(pend - p);
-        uint16_t be = (uint16_t)((col >> 8) | (col << 8));   // 大端字节序
-        uint16_t *pe = p + cnt;
-        while (p < pe) *p++ = be;
-      }
+      uint16_t *p = gpBuf[k & (GP_BLKS - 1)];
+      q = rleBlit(q, qe, p, GP_ROWS * W);
       xSemaphoreGive(gpFull);
     }
     gpProdUs = micros() - t0;
@@ -1938,6 +2170,9 @@ static void gifSwitch(int dir) {
 
 static void gifTick() {
   if (!gif.ok) { gifTickNoData(); return; }
+  // ★ 帧缓冲被让出去了（放音乐时归还给堆）：此时解帧就是读野指针，直接不动屏。
+  //   回到 GIF 页时 gotoPage() 会 gifEnsureBuf() 把它拿回来。
+  if (!gif.raw && !gif.buf) return;
   // 单帧且已经画好（HUD 也收起了）→ 没事可做，别再重画
   if (gif.frames == 1 && gifStaticDone && !gifHudOn()) return;
 
@@ -1953,8 +2188,16 @@ static void gifTick() {
     //   ahead 会变成 6500 万微秒 —— delayMicroseconds 是**原地空转**，
     //   主循环会被冻住 65 秒（串口不响应、按键全哑），看起来像死机。
     //   >20ms 一律交给调度器睡。
-    if (ahead > 20000)      vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 700) / 1000U));
-    else if (ahead > 1500)  delayMicroseconds((uint32_t)ahead - 700);
+    // ★ 几毫秒的空等也别忙着等：25fps 每帧要等 14ms，忙等就是让 core1 空转
+    //   三分之一的时间（IDLE 跑不了、软件定时器被拖、电池多费电）。
+    // ★★ 但也不能"睡 N 毫秒 + 固定忙等 M 微秒"：vTaskDelay 的唤醒会晚 1~2ms
+    //   （tick 精度 + 调度延迟），固定值补不回来，帧间隔就在 41~48ms 之间飘 ——
+    //   这就是 late 计数一直有 20~30% 的原因（平均 25fps 没错，但每帧都在抖）。
+    //   做法：先睡到只剩 ≤2.5ms，最后那一段用 micros **精确忙等到点**。
+    //   core1 只忙 6% 的时间，帧间隔误差压到 100us 以内。
+    if (ahead > 25000)      vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 3000) / 1000U));
+    else if (ahead > 3000)  vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 2500) / 1000U));
+    while ((int32_t)(gifNextUs - micros()) > 0) {}     // 精确对齐（≤2.5ms）
     return;
   }
 
@@ -1973,6 +2216,8 @@ static void gifTick() {
   // 单帧：HUD 还在时一直重画（覆盖层要跟着），HUD 收起后再画一帧干净的就收工
   if (gif.frames == 1) gifStaticDone = !gifHudOn();
   uint32_t spent = micros() - t0us;
+  if (gifDecUs  > gifDecMaxUs)  gifDecMaxUs  = gifDecUs;
+  if (gifPushUs > gifPushMaxUs) gifPushMaxUs = gifPushUs;
   uint32_t want  = gifFrameMs(gifFrame) * 1000UL;
   // ★ 单帧（静态图）不需要"下一帧"：blob 里的延时是 65535ms，直接拿来当节拍
   //   会让上面那条 ahead 变成 65 秒。压到 1 秒——HUD 收起来后 gifStaticDone
@@ -1998,18 +2243,20 @@ static void gifTick() {
     uint32_t dt = millis() - gifFpsT0;
     // ★ 这条 printf 要 8~10ms（115200 下几十字节），正好把那一帧顶晚，所以默认 30 秒一次；
     //   串口 'q' 可以把这类周期性统计全部关掉，画面彻底不受打扰。
-    if (!quietLog) Serial.printf("[gif] %.1f fps  %lu us/frame (dec %lu + push %lu)  cap %u%s  gapmax %lu late %u  frame %u/%u  flip %lu/%lu ms(%u)  loopmax %lu ms\n",
+    if (!quietLog) Serial.printf("[gif] %.1f fps  %lu us/frame (dec %lu/%lu + push %lu/%lu max)  cap %u%s  gapmax %lu late %u  frame %u/%u  flip %lu/%lu ms(%u)  loopmax %lu+%lu ms\n",
                   gifFpsCnt * 1000.0f / dt,
                   (unsigned long)gifLastUs,
-                  (unsigned long)gifDecUs, (unsigned long)gifPushUs,
+                  (unsigned long)gifDecUs,  (unsigned long)gifDecMaxUs,
+                  (unsigned long)gifPushUs, (unsigned long)gifPushMaxUs,
                   gifCap(), gifCap() ? "" : "(orig)",
                   (unsigned long)gifGapMaxUs, (unsigned)gifLateCnt,
                   (unsigned)gifFrame, (unsigned)gif.frames,
                   (unsigned long)flipLastMs, (unsigned long)flipMaxMs, (unsigned)flipCnt,
-                  (unsigned long)(loopGapMaxUs / 1000));
+                  (unsigned long)(loopGapMaxUs / 1000), (unsigned long)(gifIdleMaxUs / 1000));
     gifFpsT0 = millis();
     gifFpsCnt = 0;
     gifGapMaxUs = 0;
+    gifDecMaxUs = gifPushMaxUs = gifIdleMaxUs = 0;
     gifLateCnt  = 0;
     gifSkipCnt = 0;
     flipMaxMs = flipLastMs;
@@ -2293,6 +2540,8 @@ static void btnPush(int idx, int ev, uint32_t tDownMs) {
   portEXIT_CRITICAL(&bqMux);
 }
 
+static TaskHandle_t btnTask = nullptr;    // 按键扫描任务句柄（'M' 报栈水位用）
+
 static void btnScanTask(void *) {
   static bool     bothLatch = false, bothSent = false;
   static uint32_t bothT     = 0;
@@ -2344,7 +2593,9 @@ static void gotoPage(uint8_t p) {
   if (page == P_GIF) gpEnd();          // 离开 GIF 页先让解码任务收工、把信号量账面抹平
   page = p;
   fullRedraw = true;
-  if (p == P_GIF) gifReset();
+  // 放音乐时缓冲被还给了堆，回来要补上；但推流期间别补 —— 40KB 一拿走，
+  // 手机那边刚要发的响应就又没内存了（这就是「放音乐打不开网页」的根）。
+  if (p == P_GIF) { gifReset(); if (!mus.stream) gifEnsureBuf(); }
   if (!quietLog) Serial.printf("[btn] page %d/%d\n", page + 1, PAGE_COUNT);
 }
 
@@ -2372,8 +2623,15 @@ static void handleButtons() {
     int idx  = e & 3;
     int kind = (e & 8) ? 3 : ((e & 4) ? 2 : 1);
 
-    if (idx == 2) {                            // 双键同按 = 任何页都回时钟
-      if (page != P_CLOCK) {
+    if (idx == 2) {                            // 双键同按：时钟页刷天气 / 其它页回时钟
+      if (page == P_CLOCK) {
+        // ★ 换表盘已经交给「单键长按」了（见下面），双键在这里做原来的"立即刷天气"。
+        //   为什么这样分工：A+B 同按要求两键按下时刻差 <400ms，人手很难稳定做到，
+        //   实测经常只判成一个键 —— 于是"长按换表盘"看起来完全没反应。
+        if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
+        syncRequest = true;
+        if (!quietLog) Serial.println("[btn] both -> sync weather");
+      } else {
         pendingFlipMs = td ? td : millis();
         gotoPage(P_CLOCK);
         if (!quietLog) Serial.println("[btn] both -> home");
@@ -2399,9 +2657,15 @@ static void handleButtons() {
         gifSwitch(idx ? +1 : -1);             // GIF 页：A 上一条 / B 下一条
       }
     } else if (kind == 2 && page == P_CLOCK) {
+      // 时钟页：A 长按 = 上一套表盘，B 长按 = 下一套（只认首次，连发会一路转圈）
+      clkStyle = (uint8_t)((clkStyle + (idx ? 1 : CLK_STYLE_N - 1)) % CLK_STYLE_N);
+      clkStyleDirty = true;
+      clkStyleMs    = millis();
+      fullRedraw    = true;                    // 连日期条一起整页重画，免得新旧叠字
       if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
-      syncRequest = true;
-      if (!quietLog) Serial.println("[btn] long -> sync weather");
+      if (!quietLog) Serial.printf("[btn] clock style %u/%u = %s\n",
+                                   (unsigned)(clkStyle + 1), (unsigned)CLK_STYLE_N,
+                                   CLK_STYLE_NAME[clkStyle]);
     } else if (kind == 2) {
       if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
       pendingFlipMs = td ? td : millis();
@@ -2423,6 +2687,34 @@ static uint32_t hexN(const char *s, int n) {
   uint32_t v = 0;
   for (int i = 0; i < n; i++) v = (v << 4) | (uint32_t)hexVal(s[i]);
   return v;
+}
+
+// ---------------- 内存 / 任务体检（串口 'M'） ----------------
+// 为什么需要它：这块 N8 模组没有 PSRAM，512KB SRAM 里 fb 就吃掉 115KB，
+// 剩下的全靠"谁要用谁去拿"。以前排查内存问题只能靠猜 heap 数字，
+// 现在一次把「还剩多少、最大的连续块多大、碎片率、谁是常驻大户、每个任务栈还剩多少」
+// 全打出来 —— 栈开小了不会立刻崩，只会在某个深层分支偶发 panic，
+// 是"莫名其妙重启"最容易被忽略的来源。
+static void memReport() {
+  multi_heap_info_t hi;
+  heap_caps_get_info(&hi, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t freeB = hi.total_free_bytes;
+  uint32_t frag  = freeB ? (uint32_t)(100ULL - (uint64_t)hi.largest_free_block * 100ULL / freeB) : 0;
+  Serial.printf("[mem] 内部堆 free=%u largest=%u minfree=%u blocks=%u 碎片=%u%%\n",
+                (unsigned)freeB, (unsigned)hi.largest_free_block,
+                (unsigned)hi.minimum_free_bytes, (unsigned)hi.allocated_blocks,
+                (unsigned)frag);
+  Serial.printf("[mem] 常驻 fb=%u gif=%u/%u(需%lu) gp=%d 流水线=%uKB serialRx=%d\n",
+                (unsigned)(W * H * 2), (unsigned)gif.bufCap, (unsigned)(gif.buf ? 1 : 0),
+                (unsigned long)gif.needCap, gpOk ? 1 : 0,
+                (unsigned)(gpOk ? (GP_BLKS * GP_BYTES / 1024) : 0), 8192);
+  // uxTaskGetStackHighWaterMark 返回**剩余**栈（字节）：越小越危险，<256 就该加栈
+  TaskHandle_t self = xTaskGetCurrentTaskHandle();
+  Serial.printf("[mem] 栈余量B btn=%u web=%u gifdec=%u loop=%u\n",
+                (unsigned)(btnTask   ? uxTaskGetStackHighWaterMark(btnTask)   : 0),
+                (unsigned)(wsTaskH   ? uxTaskGetStackHighWaterMark(wsTaskH)   : 0),
+                (unsigned)(gpTask    ? uxTaskGetStackHighWaterMark(gpTask)    : 0),
+                (unsigned)(self      ? uxTaskGetStackHighWaterMark(self)      : 0));
 }
 
 static void handleSerial() {
@@ -2510,6 +2802,7 @@ static void handleSerial() {
     if (c == 'm') { spkToggleMute(); spkReport(); continue; }
     if (c == 'k') { spkPlay(SND_BOOT); Serial.println("[spk] test chime"); continue; }
     if (c == 'a') { audioReport(); continue; }                 // 音频状态
+    if (c == 'M') { memReport(); continue; }                   // 内存 / 任务栈体检
     if (c == 'h') { wsReport(); rnReport();                       // HTTP / 环形缓冲状态
                   Serial.printf("[boot] reset=%d up=%lus heap=%uK maxblk=%u\n",
                                 bootReset, (unsigned long)(millis() / 1000),
@@ -2535,6 +2828,15 @@ static void handleSerial() {
       continue;
     }
     if (c == 'w') { syncRequest = true; continue; }
+    if (c == 'd') {                       // 表盘样式循环（与 A+B 长按等价，截图/免手操作用）
+      clkStyle = (uint8_t)((clkStyle + 1) % CLK_STYLE_N);
+      clkStyleMs = millis();
+      clkStyleDirty = true;
+      fullRedraw = true;
+      Serial.printf("[ui] 表盘 %u/%u = %s\n", (unsigned)(clkStyle + 1),
+                    (unsigned)CLK_STYLE_N, CLK_STYLE_NAME[clkStyle]);
+      continue;
+    }
     if (c == 'v') {                       // 电池诊断：ADC 原始值与换算结果
       batSample();
       Serial.printf("[bat] adc %lumV -> %.2fV  %d%%  %s  %s\n",
@@ -2705,7 +3007,10 @@ static void enterLowBatSleep(float v) {
 void setup() {
   // ★ USB CDC 的接收环形缓冲默认只有约 1KB，上传 GIF 时一次灌 2048 字节块会溢出丢数据
   //   （症状：板子回 ERR short 951/2048）。必须在 Serial.begin() 之前放大。
-  Serial.setRxBufferSize(16384);
+  // ★ 8KB 是实测够用的最小值：上传按 2048 B/块走"发一块等一个 ACK"，
+  //   队列里最多压 2~3 块；16KB 是白白占着 8KB 内部 RAM（这块 N8 模组没有 PSRAM，
+  //   GIF 页空闲堆只有 33K，8KB 就是"网页能不能发出去"的差别）。
+  Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   // ★ USB CDC 的写是有超时的：主机开着串口但不读（monitor 暂停/滚屏/别的程序占着）时，
   //   USBCDC::write 会在 while(to_send) 里**忙等最多 250ms**（tx_timeout_ms 默认值），
@@ -2738,13 +3043,16 @@ void setup() {
 
   lcdInit();
   spkInit();                          // I2S 独立任务（core0/优先级1），不占帧管线
-  {                                   // 音量从 NVS 恢复（首次 55%）：音乐页长按调过就记住
+  {                                   // 音量 / 表盘样式从 NVS 恢复（首次 55% / CLASSIC）
     Preferences pf;
     if (pf.begin("ui", false)) {
       uint8_t v = pf.getUChar("vol", 55);
+      uint8_t s = pf.getUChar("clk", 0);
       pf.end();
       if (v <= 100) spkSetVol(v);
-      Serial.printf("[vol] 恢复 %u%%\n", (unsigned)v);
+      if (s < CLK_STYLE_N) clkStyle = s;
+      Serial.printf("[vol] 恢复 %u%%   [ui] 表盘 %s\n",
+                    (unsigned)v, CLK_STYLE_NAME[clkStyle]);
     }
   }
   pinMode(PIN_BTN_A, INPUT_PULLUP);   // 两个轻触开关：另一端接 GND
@@ -2752,7 +3060,9 @@ void setup() {
   delay(5);
   // 按键扫描独立任务：core1、优先级 3、4ms 一次。放 core1 是为了跟总线任务（core0）分开，
   // 优先级高于 loop 所在的任务，主循环再忙也照样能采到按下沿。
-  xTaskCreatePinnedToCore(btnScanTask, "btn", 2048, nullptr, 3, nullptr, 1);
+  // ★ 句柄留着：串口 'M' 要报每个任务的**栈水位**（见 memReport）——
+  //   栈开小了不会立刻崩，只会在某个深层分支偶发 panic，是"莫名其妙重启"的常见来源。
+  xTaskCreatePinnedToCore(btnScanTask, "btn", 2048, nullptr, 3, &btnTask, 1);
   // 开机报一次电平：H=松开（正常） L=按下/短路（接错或焊在常通组上）
   Serial.printf("[btn] A=%c B=%c   (H=松开 L=按下)\n",
                 digitalRead(PIN_BTN_A) ? 'H' : 'L',
@@ -2794,6 +3104,11 @@ void setup() {
   Serial.printf("[gif] 全专辑最大帧 %lu B（启动预留）\n", (unsigned long)gif.wantCap);
   gifLoad();
 
+  // ★ 别把双核流水线的 30KB 挪到 WiFi 之前拿（试过，2026-11-28 22:0x）：
+  //   WiFi 驱动初始化要 4 个 rx buffer，多的 30KB 一占就只剩 3 个 →
+  //   "Failed to deinit Wi-Fi driver (0x3001)"，WiFi 直接起不来。
+  //   这块板子的内存是硬账，动一处就挤到别人。
+
   connectWiFi(15000);
   if (wifiUp()) {
     splash("WIFI OK", WiFi.localIP().toString().c_str(), C_GREEN);
@@ -2830,12 +3145,73 @@ void loop() {
     }
     loopPrevUs = nu;
   }
+  uint32_t tLoop0 = micros();     // 非 GIF 部分耗时起点（统计帧间隔抖动到底出在哪）
   handleSerial();
   handleButtons();
 
+  // ★★ 放音乐时归还 GIF 帧缓冲：HTTP 任务只置 gifWantFree（见 gif_store.h），
+  //   真正的 free 在这里做 —— 主循环和 gifTick 是同一个线程，天然不会撞车。
+  //   （原来的写法是在 HTTP 任务里直接 gifFree，core1 正在解帧 → LoadProhibited，
+  //     实测「每放一次音乐就 panic 重启一次」。）
+  if (gifWantFree) {
+    gifWantFree = false;
+    gpEnd();                      // 双核解码任务先收工，别让它继续读这块内存
+    uint32_t h0 = (uint32_t)ESP.getFreeHeap();
+    gifFree();
+    Serial.printf("[gif] 放音乐：帧缓冲归还堆（heap %uK -> %uK）\n",
+                  (unsigned)(h0 / 1024), (unsigned)(ESP.getFreeHeap() / 1024));
+  }
+
   // 手机点播服务端：WiFi 一通就拉起来（只建一次）
   if (!wsUp && wifiUp()) wsBegin();
+  wsWatchdog();              // ★ web 任务卡死 → 整机重启（详情见 webstream.h）
+
+  // 放音乐时 40KB 帧缓冲被还给了堆（/start 里做的，为的是手机网页能发出去）。
+  // 这里收尾两件事：屏切到音乐页（GIF 反正也没缓冲了）；停流后把缓冲要回来。
+  {
+    static bool gifGivenAway = false;
+    static bool lastStream = false;
+    if (mus.stream != lastStream) {
+      lastStream = mus.stream;
+      Serial.printf("[gif] stream=%d page=%u buf=%d need=%lu heap=%uK\n",
+                    (int)mus.stream, (unsigned)page, gif.buf ? 1 : 0,
+                    (unsigned long)gif.needCap, (unsigned)(ESP.getFreeHeap() / 1024));
+    }
+    // 只要「在推流 + 缓冲不在了」就记账，别把判断绑在 GIF 页上：
+    // 上一轮播放结束后 page 已经停在音乐页，再按 page==P_GIF 判断就永远记不上账、
+    // 停流后也就永远不会把 40KB 要回来（实测踩过：cap 一直是 0）。
+    if (mus.stream && !gifGivenAway && !gif.buf && gif.needCap) {
+      gifGivenAway = true;
+      if (page == P_GIF) gotoPage(P_MUSIC);
+    }
+    // ★ 停流后**不自动**把 40KB 要回来。实测：推流结束后再从碎片堆里挖 37KB，
+    //   会把剩下那 21KB 切成 3KB 的小块（启动时分配才留得下 12KB 连续块），
+    //   于是网页又发不出去、又卡死一次。
+    //   改成「谁要用谁去拿」：gotoPage(P_GIF) 里按需 gifEnsureBuf()。
+    //   平时停在音乐页/别的页，堆就一直是 60K，手机网页怎么访问都不会死。
+    if (!mus.stream) gifGivenAway = false;
+  }
   rnPump();                  // 推进 U5 环形区的预擦水位
+
+  // 推流期间别让 WiFi 睡：modem sleep 要等 AP 的 DTIM 才肯下发，
+  // 每个 32KB 块平白多等 100~300ms。板子这头再叠上手机那头的省电，
+  // 每块的耗时就贴到播放速度（32KB = 0.52s）了，稍微一抖就断流。
+  //
+  // ★★ 网页也一样，而且更冤：实测**每个 HTTP 请求固定多 175~185ms**
+  //   （连 158 字节的 favicon 都要 180ms，与体积无关 —— 就是等 DTIM 窗口）。
+  //   手机打开页面 = 四五个请求串起来 = 1 秒多白屏，点一下也要顿半秒。
+  //   所以网页也按「有人在用」处理：120 秒内有请求就不睡，静默后自动回去省电。
+  {
+    static bool psOff = false;
+    bool busyWeb = (wsActT && millis() - wsActT < 120000UL);
+    bool needOff = mus.stream || busyWeb;
+    if (needOff != psOff) {
+      psOff = needOff;
+      WiFi.setSleep(!needOff);
+      if (!quietLog) Serial.printf("[wifi] sleep=%d (stream=%d web=%d)\n",
+                                   (int)!needOff, (int)mus.stream, (int)busyWeb);
+    }
+  }
 
   struct tm t;
   bool have = nowTM(&t);
@@ -2867,8 +3243,36 @@ void loop() {
     else if (page != P_GIF) fullRedraw = true;
   }
 
+  // 手机网页刚往 U5 里加/删了内容 → 重新扫索引 + 重载当前那条。
+  // ★ 必须回主循环做：HTTP 任务里调 gifSelect / gifLoad 会跟这里的推屏、解码任务撞车。
+  if (albDirty) {
+    albDirty = false;
+    gpEnd();                             // 先让解码任务收工，免得它读着读着索引变了
+    uint8_t keep = albumIdx;
+    albumScan();
+    gif.wantCap = gifMaxFrameAll();
+    if (!albumN) {
+      gif.ok = false;
+      gif.frames = 0;
+    } else {
+      if (keep >= albumN) keep = albumN - 1;
+      if (!gifSelect(keep) && !quietLog) Serial.println("[alb] 网页更新后重载失败");
+      gifReset();
+      gifHudMs = millis();
+    }
+    if (!quietLog) Serial.printf("[alb] 网页更新：%u 条，已用 %lu KB\n",
+                                 (unsigned)albumN, (unsigned long)(albumEnd / 1024));
+    if (page != P_GIF) fullRedraw = true;
+  }
+
   if (page == P_GIF) {
     if (fullRedraw) { fullRedraw = false; gifReset(); }
+    // 记一下"非 GIF 部分"这一圈花了多久：如果是它偶发 10ms，那就是网络/串口/按键
+    // 在插队；反之就是 U5 读或 SPI 推屏本身慢（看 dec/push 的 max）。
+    {
+      uint32_t d = micros() - tLoop0;
+      if (d > gifIdleMaxUs) gifIdleMaxUs = d;
+    }
     gifTick();                            // 自己整屏推，不走脏矩形
   } else {
     if (fullRedraw) {
@@ -2883,6 +3287,8 @@ void loop() {
     } else if (page == P_CLOCK && !have && lastSec != -1) {
       drawClock(nullptr);
       lastSec = -1;
+    } else if (page == P_SYS) {
+      sysTick();                          // 仪表盘：只重画变的那几行
     }
     flushScreen();
   }
@@ -2966,6 +3372,15 @@ void loop() {
     if (pf.begin("ui", false)) { pf.putUChar("vol", spkVol); pf.end(); }
   }
 
+  // 表盘样式同样攒 3 秒再写：连按几下只是试样式，不该每下都擦一次 NVS
+  if (clkStyleDirty && millis() - clkStyleMs > 3000UL) {
+    clkStyleDirty = false;
+    Preferences pf;
+    if (pf.begin("ui", false)) { pf.putUChar("clk", clkStyle); pf.end(); }
+    if (!quietLog) Serial.printf("[ui] 表盘存 NVS = %u (%s)\n",
+                                 (unsigned)clkStyle, CLK_STYLE_NAME[clkStyle]);
+  }
+
   // 天气：成功则 10 分钟一次，失败 60 秒后重试
   // ★ 播 GIF 时一律不刷（page != P_GIF）：fetchWeather / fetchAir 是阻塞的，
   //   成功要 0.5~1.5 秒，失败要等满超时 —— 那就是"隔一会卡一下"最狠的一刀。
@@ -2986,12 +3401,36 @@ void loop() {
     }
   }
 
-  // WiFi 掉线：20 秒重连一次，不阻塞显示
+  // WiFi 掉线：退避重连（20s → 30s → 硬重启 → 再来），不阻塞显示。
+  // ★ 只调 WiFi.reconnect() 是不够的：STA 卡在 connecting 状态时它直接返回
+  //   ESP_ERR_WIFI_CONN（串口刷 "sta is connecting, return error"），而状态永远不恢复 ——
+  //   实测刷了十几分钟也连不回来，网页一直打不开。必须先 disconnect 再 begin 才真能重置。
+  // ★★ 但硬重启本身很重：实测 `WiFi.disconnect()+begin()` 阻塞 **436ms**，
+  //   正好是 GIF 的十几帧（串口 gapmax 436009、画面明显一顿）。所以：
+  //   停在 GIF 页时只做轻量 reconnect（几十 ms），等离开 GIF 页再补硬重启。
+  // ★ 也别每 20 秒死磕：热点没开的时候那是纯浪费射频和日志，拉长到 60 秒一次。
   static uint32_t lastRetry = 0;
-  if (!wifiUp() && millis() - lastRetry > 20000UL) {
+  static uint8_t  wifiFail  = 0;
+  static uint32_t retryGap  = 20000UL;
+  if (wifiUp()) {
+    wifiFail = 0;
+    retryGap = 20000UL;
+  } else if (millis() - lastRetry > retryGap) {
     lastRetry = millis();
-    Serial.println("[wifi] reconnect...");
-    WiFi.reconnect();
+    if (wifiFail < 200) wifiFail++;            // 饱和，别让 uint8 回绕
+    if (wifiFail >= 3 && page != P_GIF) {      // GIF 页先忍着，画面优先
+      wifiFail = 0;
+      retryGap = 60000UL;
+      Serial.println("[wifi] 硬重启 STA");
+      WiFi.disconnect(false, false);       // 只断连，不关射频、不清已存配置
+      delay(20);
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    } else {
+      retryGap = 15000UL;
+      if (!quietLog) Serial.println("[wifi] reconnect...");
+      WiFi.reconnect();
+    }
   }
   // 联网恢复但时钟还没对 → 补一次 NTP
   static uint32_t lastNtp = 0;
@@ -3001,5 +3440,8 @@ void loop() {
     if (page != P_GIF) fullRedraw = true;
   }
 
-  delay(page == P_GIF ? 1 : 20);
+  // GIF 页不额外等：gifTick 已经按 gifNextUs 睡到点，这里再 delay(1)
+  // 就是给每帧白加 1~2ms（节拍靠累加能补回来，但精度和 late 统计都被搅乱）。
+  // delay(0) = 让出一次调度，几乎不耗时。
+  delay(page == P_GIF ? 0 : 20);
 }

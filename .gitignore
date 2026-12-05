@@ -49,3 +49,12 @@ hardware/drc*.rpt
 # 代码备份（历史由 git 管）
 *.bak
 *.bak_*
+
+# ---- 手机端转码的对拍产物（tools/webtest 里随时可重新生成）----
+tools/webtest/*.bin
+tools/webtest/*.rgb
+tools/webtest/*.gif
+tools/webtest/www_inline.js
+
+# ---- 根目录误产出的 GIF blob（gif2bin 把地址当输出名跑出来的产物）----
+/400000
