@@ -284,9 +284,13 @@ MAX98357A（U4）底部的散热焊盘上锡太多，芯片被顶高 0.1mm，**1
 1. Arduino IDE + **esp32 core 4.0.x**
 2. **必须有 `weather_clock/secrets.h`**（已 gitignore）：
    ```cpp
-   #define WIFI_SSID "your-ssid"
-   #define WIFI_PASS "your-pass"
+   struct WifiCred { const char *ssid; const char *pass; };
+   static const WifiCred WIFI_APS[] = {
+     { "your-ssid",   "your-pass" },
+     { "your-ssid-2", "your-pass-2" },   // 可填多个热点，按顺序尝试
+   };
    ```
+   开机按顺序尝试；掉线重连失败 3 次后硬重启 STA 时轮换到下一个热点。
    从 `secrets.h.example` 复制改名。
 3. 板子选 **ESP32-S3 Dev Module**，下面两项**必须改**，否则屏黑或刷不进去：
    - **USB CDC On Boot: `Enabled`** ← 不开就看不到串口输出

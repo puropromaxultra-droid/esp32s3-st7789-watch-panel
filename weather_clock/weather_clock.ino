@@ -2533,14 +2533,32 @@ static void splash(const char *l1, const char *l2, uint16_t c2) {
 // ---------------- WiFi / NTP ----------------
 static bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
 
+static uint8_t wifiApIdx = 0;            // 当前在用 / 最近一次尝试的热点下标（WIFI_APS）
+
+static void wifiBeginAp(uint8_t idx) {
+  wifiApIdx = (uint8_t)(idx % WIFI_AP_COUNT);
+  WiFi.mode(WIFI_STA);
+  // ★ 上一轮还在 connecting 时直接 begin 会被驱动拒掉（"sta is connecting, cannot set config"），
+  //   第二个热点根本没开始连。必须先断开，等状态落到 disconnected 再 begin。
+  WiFi.disconnect(false, false);
+  delay(20);
+  WiFi.begin(WIFI_APS[wifiApIdx].ssid, WIFI_APS[wifiApIdx].pass);
+}
+
+// 依次尝试 WIFI_APS 里每个热点，总预算 ms（平均分给各热点）
 static void connectWiFi(uint32_t ms) {
-  Serial.printf("[wifi] connecting %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);                 // ★ 必须开 modem sleep：false 时 WiFi 常驻 ~100mA
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  uint32_t t0 = millis();
-  while (!wifiUp() && millis() - t0 < ms) { delay(250); Serial.print("."); }
-  Serial.println(wifiUp() ? " OK " + WiFi.localIP().toString() : " FAIL");
+  uint32_t per = ms / WIFI_AP_COUNT;
+  if (per < 3000) per = 3000;
+  for (uint8_t i = 0; i < WIFI_AP_COUNT && !wifiUp(); i++) {
+    wifiBeginAp(i);
+    Serial.printf("[wifi] connecting %s", WIFI_APS[wifiApIdx].ssid);
+    uint32_t t0 = millis();
+    while (!wifiUp() && millis() - t0 < per) { delay(250); Serial.print("."); }
+    if (wifiUp()) Serial.println(" OK " + WiFi.localIP().toString());
+    else          Serial.printf(" FAIL (status=%d)\n", (int)WiFi.status());
+  }
 }
 
 static bool ntpSync(uint32_t ms) {
@@ -3597,11 +3615,10 @@ void loop() {
     if (wifiFail >= 3 && page != P_GIF) {      // GIF 页先忍着，画面优先
       wifiFail = 0;
       retryGap = 60000UL;
-      Serial.println("[wifi] 硬重启 STA");
+      Serial.printf("[wifi] 硬重启 STA -> %s\n", WIFI_APS[(wifiApIdx + 1) % WIFI_AP_COUNT].ssid);
       WiFi.disconnect(false, false);       // 只断连，不关射频、不清已存配置
       delay(20);
-      WiFi.mode(WIFI_STA);
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      wifiBeginAp((uint8_t)(wifiApIdx + 1));   // 换下一个热点（只有一个时就是原热点）
     } else {
       retryGap = 15000UL;
       if (!quietLog) Serial.println("[wifi] reconnect...");
