@@ -99,10 +99,13 @@
 #define BTN_DN_CNT         2     // 连续几次 LOW 采样才算按下（≈2ms）
 #define BTN_UP_MS         16     // 松手要稳定多久才算松开
 #define BTN_MIN_MS        60     // 两次"按下"之间至少隔这么久（防抖动把一次按动拆成多次翻页）
-#define BTN_LONG_MS     1200     // 单键长按（页面动作，见 handleButtons）
-#define BTN_REP_MS       260     // 长按按住不放时的连发间隔（调音量用）
-#define BTN_BOTH_MS      700     // 双键同按 = 回时钟（给"长按被页面占用"的页留逃生口）
-#define BTN_PAIR_MS      400     // 只有两键按下时刻相差 <400ms 才算"同按"
+#define BTN_LONG_MS      900     // 单键长按（页面动作，见 handleButtons）
+                                 // （原 1200：按住一秒多才有反应，调亮度/音量像没按动）
+#define BTN_REP_MS       140     // 长按按住不放时的连发间隔（调音量/亮度用，原 260 太顿）
+#define BTN_BOTH_MS      550     // 双键同按 = 回时钟（给"长按被页面占用"的页留逃生口）
+                                 // ★ 必须满足 BOTH_MS + PAIR_MS < LONG_MS，否则先按下的那个键
+                                 //   会在双键判定之前先触发单键长按（比如 A+B 被当成"长按 A 调值"）。
+#define BTN_PAIR_MS      300     // 只有两键按下时刻相差 <300ms 才算"同按"
                                  // （A 是飞线，IO0 偶尔被 WiFi 干扰出假低电平，
                                  //   若不配对就会把 B 的单键短按当双键吞掉）
 
@@ -1388,7 +1391,7 @@ static void musicVol(int dir) {
   spkMute = false;
   spkSetVol(v);
   // 播放中不要塞提示音：spkTask 被 PCM 钩子占着，合成的"嘀"根本出不来，只会白占队列
-  if (!mus.stream) spkPlay(SND_KEY);
+  // （提示音改由 handleButtons 在长按首次响一次，连发不再每档都响）
   if (page == P_MUSIC) { drawVolRow(); flushScreen(); }
   volDirty  = true;                           // 让主循环攒 3 秒后写 NVS
   volSaveMs = millis();
@@ -2262,8 +2265,14 @@ static void gifTick() {
     //   这就是 late 计数一直有 20~30% 的原因（平均 25fps 没错，但每帧都在抖）。
     //   做法：先睡到只剩 ≤2.5ms，最后那一段用 micros **精确忙等到点**。
     //   core1 只忙 6% 的时间，帧间隔误差压到 100us 以内。
-    if (ahead > 25000)      vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 3000) / 1000U));
-    else if (ahead > 3000)  vTaskDelay(pdMS_TO_TICKS((uint32_t)(ahead - 2500) / 1000U));
+    // ★ 用 ulTaskNotifyTake 代替 vTaskDelay：按键任务 btnPush() 会 xTaskNotifyGive 把这里捅醒，
+    //   于是按键处理延迟从「最多一帧（40ms）」降到 1~2ms；被唤醒就直接 return，
+    //   回 loop 先消费按键（handleButtons 在 gifTick 之前调用）。
+    if (ahead > 25000) {
+      if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)(ahead - 3000) / 1000U))) return;
+    } else if (ahead > 3000) {
+      if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)(ahead - 2500) / 1000U))) return;
+    }
     while ((int32_t)(gifNextUs - micros()) > 0) {}     // 精确对齐（≤2.5ms）
     return;
   }
@@ -2343,46 +2352,54 @@ static void gifTick() {
 #define SET_N 4
 static uint8_t setSel = 0;                  // 0 自动调暗 1 亮度 2 WiFi 3 WiFi 自动关闭
 
-static void drawSetPage() {
+// 重画设置页的一行（局部刷新：调值/切项只推这一行 ~21KB，不再整屏清屏闪一下）
+static void drawSetRow(int i) {
   char b[24];
-  drawPageTag("SETTINGS");
   const int bw = W - 28;                    // 进度条宽
+  const bool sel = (setSel == i);
+  const int  y   = 38 + i * 46;
+  const uint16_t col = sel ? C_CYAN : C_GRAY;
+  int pw = 0;
 
-  for (int i = 0; i < SET_N; i++) {
-    const bool sel = (setSel == i);
-    const int  y   = 38 + i * 46;
-    const uint16_t col = sel ? C_CYAN : C_GRAY;
-    int pw = 0;
+  fillRect(0, y, W, 44, sel ? C_LINE : C_BG);     // 选中行底
+  if (sel) fillRect(0, y, 4, 44, C_CYAN);         // 左侧选中条
 
-    fillRect(0, y, W, 44, sel ? C_LINE : C_BG);     // 选中行底
-    if (sel) fillRect(0, y, 4, 44, C_CYAN);         // 左侧选中条
-
-    if (i == 0) {
-      text("DIM AFTER", 14, y + 6, col, 1);
-      if (blDimIdx == 0)               snprintf(b, sizeof(b), "OFF");
-      else if (DIM_TAB[blDimIdx] < 60) snprintf(b, sizeof(b), "%us", (unsigned)DIM_TAB[blDimIdx]);
-      else                             snprintf(b, sizeof(b), "%umin", (unsigned)(DIM_TAB[blDimIdx] / 60));
-      pw = (int)((uint32_t)bw * blDimIdx / (uint32_t)(DIM_N - 1));
-    } else if (i == 1) {
-      text("BRIGHT", 14, y + 6, col, 1);
-      snprintf(b, sizeof(b), "%u%%", (unsigned)blBright);
-      pw = (int)((uint32_t)bw * (uint32_t)(blBright - 5) / 95U);
-    } else if (i == 2) {
-      text("WIFI", 14, y + 6, col, 1);
-      snprintf(b, sizeof(b), "%s", wifiOn ? "ON" : "OFF");
-      pw = wifiOn ? bw : 0;
-    } else {
-      text("AUTO OFF", 14, y + 6, col, 1);
-      if (WIFI_OFF_TAB[wifiOffIdx] == 0) snprintf(b, sizeof(b), "OFF");
-      else snprintf(b, sizeof(b), "%um", (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
-      pw = (int)((uint32_t)bw * wifiOffIdx / (uint32_t)(WIFI_OFF_N - 1));
-    }
-    text(b, W - 14 - textW(b, 2), y + 2, C_WHITE, 2);
-    fillRect(14, y + 30, bw, 5, C_TRACK);
-    if (pw > 0) fillRect(14, y + 30, pw, 5, col);
+  if (i == 0) {
+    text("DIM AFTER", 14, y + 6, col, 1);
+    if (blDimIdx == 0)               snprintf(b, sizeof(b), "OFF");
+    else if (DIM_TAB[blDimIdx] < 60) snprintf(b, sizeof(b), "%us", (unsigned)DIM_TAB[blDimIdx]);
+    else                             snprintf(b, sizeof(b), "%umin", (unsigned)(DIM_TAB[blDimIdx] / 60));
+    pw = (int)((uint32_t)bw * blDimIdx / (uint32_t)(DIM_N - 1));
+  } else if (i == 1) {
+    text("BRIGHT", 14, y + 6, col, 1);
+    snprintf(b, sizeof(b), "%u%%", (unsigned)blBright);
+    pw = (int)((uint32_t)bw * (uint32_t)(blBright - 5) / 95U);
+  } else if (i == 2) {
+    text("WIFI", 14, y + 6, col, 1);
+    snprintf(b, sizeof(b), "%s", wifiOn ? "ON" : "OFF");
+    pw = wifiOn ? bw : 0;
+  } else {
+    text("AUTO OFF", 14, y + 6, col, 1);
+    if (WIFI_OFF_TAB[wifiOffIdx] == 0) snprintf(b, sizeof(b), "OFF");
+    else snprintf(b, sizeof(b), "%um", (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
+    pw = (int)((uint32_t)bw * wifiOffIdx / (uint32_t)(WIFI_OFF_N - 1));
   }
+  text(b, W - 14 - textW(b, 2), y + 2, C_WHITE, 2);
+  fillRect(14, y + 30, bw, 5, C_TRACK);
+  if (pw > 0) fillRect(14, y + 30, pw, 5, col);
+}
 
+static void drawSetPage() {
+  drawPageTag("SETTINGS");
+  for (int i = 0; i < SET_N; i++) drawSetRow(i);
   text("tap A: item  hold A-/B+", 14, 226, C_GRAY2, 1);
+}
+
+// 局部刷新设置页若干行（只标脏这几行并推上去）
+static void setRedrawRows(uint8_t mask) {
+  if (page != P_SET) { fullRedraw = true; return; }
+  for (int i = 0; i < SET_N; i++) if (mask & (1 << i)) drawSetRow(i);
+  flushScreen();
 }
 
 // 设置页里 WIFI 一行：长按（只认首次）切换开/关，实际动作交给 loop 的 wifiApply()
@@ -2393,7 +2410,7 @@ static void wifiToggleByUser() {
   blActMs = millis();
   blDirty = true;
   blSaveMs = millis();
-  fullRedraw = true;
+  setRedrawRows(1 << 2);                    // 只重画 WIFI 行（在 SET 页时）
   if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
   if (!quietLog) Serial.printf("[wifi] user -> %s\n", wifiOn ? "ON" : "OFF");
 }
@@ -2428,8 +2445,7 @@ static void blAdjust(int dir) {
   blActMs = millis();                             // 调值本身就说明"有人在用"
   blDirty = true;
   blSaveMs = millis();
-  fullRedraw = true;
-  if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
+  setRedrawRows(1 << setSel);                     // 只重画改动的这一行（提示音由调用方首次响一次）
   if (!quietLog) Serial.printf("[bl] bright=%u%% dim=%us woff=%um sel=%u\n",
                                (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx],
                                (unsigned)WIFI_OFF_TAB[wifiOffIdx], (unsigned)setSel);
@@ -2660,14 +2676,16 @@ static void wifiApply() {
     WiFi.setSleep(true);
     wifiBeginAp(wifiApIdx);         // 非阻塞：连接结果由 loop 的重试逻辑接手
     wxRetryMs = millis() + 2000UL;  // 刚开网，天气/时间很快补一次
-    if (page != P_GIF) fullRedraw = true;
+    if (page == P_SET) setRedrawRows(1 << 2);
+    else if (page != P_GIF) fullRedraw = true;
   } else {
     Serial.println("[wifi] 关闭");
     wsStop();                       // 先停 HTTP 服务（否则看门狗/accept 会盯着死连接）
     WiFi.disconnect(true, false);   // wifioff = true：关射频
     WiFi.mode(WIFI_OFF);
     lastNet = 0;
-    if (page != P_GIF) fullRedraw = true;
+    if (page == P_SET) setRedrawRows(1 << 2);
+    else if (page != P_GIF) fullRedraw = true;
   }
 }
 
@@ -2756,6 +2774,8 @@ static volatile uint8_t bqHead = 0, bqTail = 0;
 static volatile uint8_t bqEv[BTN_EVQ];       // bit0-1 = 键号(0=A 1=B 2=双键), bit2 = 长按, bit3 = 连发
 static volatile uint32_t bqTDown[BTN_EVQ];   // 该键按下的时刻（millis）
 
+static TaskHandle_t loopTaskH = nullptr;  // 主循环所在任务（按键事件用来立刻唤醒它）
+
 static void btnPush(int idx, int ev, uint32_t tDownMs) {
   portENTER_CRITICAL(&bqMux);
   uint8_t n = (uint8_t)((bqHead + 1) % BTN_EVQ);
@@ -2766,6 +2786,10 @@ static void btnPush(int idx, int ev, uint32_t tDownMs) {
   bqTDown[bqHead] = tDownMs;
   bqHead = n;
   portEXIT_CRITICAL(&bqMux);
+  // ★ 主循环可能正睡在 GIF 帧间隔里（最多 40ms）或非 GIF 页的休眠里：
+  //   立刻捅醒它，按键事件不用等下一帧 / 下一圈才被处理。
+  //   自己给自己 notify 会留计数，所以只在别的任务里 notify。
+  if (loopTaskH && xTaskGetCurrentTaskHandle() != loopTaskH) xTaskNotifyGive(loopTaskH);
 }
 
 static TaskHandle_t btnTask = nullptr;    // 按键扫描任务句柄（'M' 报栈水位用）
@@ -2873,8 +2897,9 @@ static void handleButtons() {
       pendingFlipMs = td ? td : millis();     // 计时从"手指按下"算，不是从"程序看到"算
       // 设置页：A 短按 = 换选中项（四项循环），不翻页；B 短按照旧翻下一页
       if (page == P_SET && idx == 0) {
+        uint8_t old = setSel;
         setSel = (uint8_t)((setSel + 1) % SET_N);
-        fullRedraw = true;
+        setRedrawRows((uint8_t)((1 << old) | (1 << setSel)));
         if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
         if (!quietLog) Serial.printf("[ui] set sel=%u\n", (unsigned)setSel);
         continue;
@@ -2891,9 +2916,11 @@ static void handleButtons() {
       if (setSel == 2) {                      // WIFI 行：长按只认首次 = 切换开/关
         if (kind == 2) wifiToggleByUser();
       } else {
+        if (kind == 2 && !spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);   // 连发不再每档响
         blAdjust(idx ? +1 : -1);              // 设置页：A 减 / B 加（连发能从 5% 扫到 100%）
       }
     } else if (page == P_MUSIC) {
+      if (kind == 2 && !mus.stream && !spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
       musicVol(idx ? +1 : -1);                // 音乐页：A 音量− / B 音量+（可按住扫）
     } else if (page == P_GIF && albumN > 1) {
       if (kind == 2) {                        // 只认首次：连发会把 300KB 一条条读爆
@@ -2974,7 +3001,11 @@ static void handleSerial() {
     if (c == 'H') { btnPush(2, 2, millis()); continue; }   // 注入"双键同按"（回时钟）
     if (c == 'O') { gotoPage(P_SET); continue; }           // 直接跳到设置页（调亮度用）
     if (c == 'o') {                                        // 设置页：切换选中项（等价短按 A）
-      if (page == P_SET) { setSel = (uint8_t)((setSel + 1) % SET_N); fullRedraw = true; }
+      if (page == P_SET) {
+        uint8_t old = setSel;
+        setSel = (uint8_t)((setSel + 1) % SET_N);
+        setRedrawRows((uint8_t)((1 << old) | (1 << setSel)));
+      }
       Serial.printf("[ui] set sel=%u  page=%u\n", (unsigned)setSel, (unsigned)(page + 1));
       continue;
     }
@@ -3418,6 +3449,7 @@ void setup() {
 }
 
 void loop() {
+  if (!loopTaskH) loopTaskH = xTaskGetCurrentTaskHandle();   // 按键任务用它来唤醒主循环
   // 主循环空转间隔：>150ms 说明 loop 被某一步堵住了（printf / 网络 / 整屏重绘），
   // 这是"时不时卡一下"最直接的证据，窗口内取最大值随统计行一起报。
   {
@@ -3528,6 +3560,7 @@ void loop() {
   if (net != lastNet) {
     lastNet = net;
     if (page == P_CLOCK && !fullRedraw) drawHeader(have ? &t : nullptr);
+    else if (page == P_SET) setRedrawRows(1 << 2);   // 设置页只动 WIFI 行，别整页闪
     else if (page != P_GIF) fullRedraw = true;
   }
 
@@ -3753,6 +3786,8 @@ void loop() {
 
   // GIF 页不额外等：gifTick 已经按 gifNextUs 睡到点，这里再 delay(1)
   // 就是给每帧白加 1~2ms（节拍靠累加能补回来，但精度和 late 统计都被搅乱）。
-  // delay(0) = 让出一次调度，几乎不耗时。
-  delay(page == P_GIF ? 0 : 20);
+  // 非 GIF 页：原来 delay(20) 让每次按键白等 0~20ms（按动发顿的主因之一）；
+  // 改成 5ms 可唤醒休眠 —— 按键任务 notify 立刻醒，平时仍然睡。
+  if (page == P_GIF) delay(0);
+  else ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
 }
