@@ -205,6 +205,19 @@ static void blTick() {
   }
 }
 
+// ---------------- CPU 调频（省电） ----------------
+// 平时 240MHz 没必要：GIF 页全速 25fps 每帧 ~25ms（40ms 预算），160MHz 解码变慢 ~5ms 仍够，
+// 省下主频电流；静态页（CLOCK 等）只 1Hz 局部刷新 → 80MHz（WiFi 协议栈最低要求 80）。
+// S3 的 APB 始终 80MHz（240/3、160/2、80/1），SPI 80MHz 刷屏 / LEDC / UART 频率都不变。
+static uint16_t cpuMhzCur = 0;
+static void cpuSetMhz(uint16_t mhz) {
+  if (cpuMhzCur == mhz) return;
+  if (setCpuFrequencyMhz(mhz)) {
+    if (cpuMhzCur && !quietLog) Serial.printf("[pwr] cpu %u -> %u MHz\n", (unsigned)cpuMhzCur, (unsigned)mhz);
+    cpuMhzCur = mhz;
+  }
+}
+
 // ---------------- SPI 底层 ----------------
 static void tCmd(uint8_t c) {
   digitalWrite(PIN_DC, LOW);
@@ -2216,6 +2229,13 @@ static void gifTick() {
   // ★ 帧缓冲被让出去了（放音乐时归还给堆）：此时解帧就是读野指针，直接不动屏。
   //   回到 GIF 页时 gotoPage() 会 gifEnsureBuf() 把它拿回来。
   if (!gif.raw && !gif.buf) return;
+
+  // ★ 自动调暗期间当屏保：降到 2fps（见下面 want）。原来全速时解码+推屏占 ~62% 时间，
+  //   是除背光/射频外最大的功耗。任何按键/串口把 blDimmed 清掉后，
+  //   这里立刻把 gifNextUs 拉回现在，不用等剩下的慢间隔。
+  static bool gifDimPrev = false;
+  if (gifDimPrev && !blDimmed) gifNextUs = micros();
+  gifDimPrev = blDimmed;
   // 单帧且已经画好（HUD 也收起了）→ 没事可做，别再重画
   if (gif.frames == 1 && gifStaticDone && !gifHudOn()) return;
 
@@ -2262,6 +2282,7 @@ static void gifTick() {
   if (gifDecUs  > gifDecMaxUs)  gifDecMaxUs  = gifDecUs;
   if (gifPushUs > gifPushMaxUs) gifPushMaxUs = gifPushUs;
   uint32_t want  = gifFrameMs(gifFrame) * 1000UL;
+  if (blDimmed && want < 500000UL) want = 500000UL;   // 调暗屏保：最多 2fps（省 SPI/CPU 大头）
   // ★ 单帧（静态图）不需要"下一帧"：blob 里的延时是 65535ms，直接拿来当节拍
   //   会让上面那条 ahead 变成 65 秒。压到 1 秒——HUD 收起来后 gifStaticDone
   //   就会让 gifTick 在开头直接 return，这一秒只是给 HUD 留重画机会。
@@ -2538,6 +2559,9 @@ static uint8_t wifiApIdx = 0;            // 当前在用 / 最近一次尝试的
 static void wifiBeginAp(uint8_t idx) {
   wifiApIdx = (uint8_t)(idx % WIFI_AP_COUNT);
   WiFi.mode(WIFI_STA);
+  // 省电：默认最大 19.5dBm，降到 15dBm（发射功率约 1/3）；家用 / 手机热点同屋足够，
+  // 发射峰值电流明显下降。切 mode 后重设一次（驱动里的配置不必依赖上次残留）。
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   // ★ 上一轮还在 connecting 时直接 begin 会被驱动拒掉（"sta is connecting, cannot set config"），
   //   第二个热点根本没开始连。必须先断开，等状态落到 disconnected 再 begin。
   WiFi.disconnect(false, false);
@@ -3326,6 +3350,9 @@ void loop() {
   handleSerial();
   handleButtons();
   blTick();                       // 自动调暗：无人操作满 N 秒就把背光压到设定值的 30%
+  // CPU 频率：GIF 全速 → 160MHz（保 25fps 有余量）；GIF 调暗(2fps) / 静态页 → 80MHz。
+  // 放在 blTick 之后、gifTick 之前：按键唤醒那一轮就升回 160，画面不卡。
+  cpuSetMhz((page == P_GIF && !blDimmed) ? 160 : 80);
 
   // ★★ 放音乐时归还 GIF 帧缓冲：HTTP 任务只置 gifWantFree（见 gif_store.h），
   //   真正的 free 在这里做 —— 主循环和 gifTick 是同一个线程，天然不会撞车。
