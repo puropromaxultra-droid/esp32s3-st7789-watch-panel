@@ -768,7 +768,7 @@ static void wsHandle(WiFiClient &c) {
 static void wsTask(void *) {
   for (;;) {
     wsBeat = millis();
-    if (!wsSrv) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+    if (!wsSrv || !wsUp) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     WiFiClient c = wsSrv->accept();
     if (!c) { wsAccNo++; vTaskDelay(pdMS_TO_TICKS(12)); continue; }
     wsAccOk++;
@@ -795,23 +795,38 @@ static void wsTask(void *) {
   }
 }
 
+// 启动 / 重启 HTTP 服务。WiFi 关掉再打开时 wsSrv 还在，只要重新 listen 即可。
 static bool wsBegin() {
-  if (wsSrv) return true;
-  wsLogInit();                       // 先把上次卡死前留下的现场打出来
-  wsSrv = new WiFiServer(80);
-  if (!wsSrv) return false;
+  if (wsUp) return true;
+  if (!wsSrv) {
+    wsLogInit();                       // 先把上次卡死前留下的现场打出来
+    wsSrv = new WiFiServer(80);
+    if (!wsSrv) return false;
+  }
   wsSrv->begin();
   wsSrv->setNoDelay(true);
-  if (xTaskCreatePinnedToCore(wsTask, "web", 6144, nullptr, 2, &wsTaskH, 0) != pdPASS) {
+  if (!wsTaskH && xTaskCreatePinnedToCore(wsTask, "web", 6144, nullptr, 2, &wsTaskH, 0) != pdPASS) {
     delete wsSrv;
     wsSrv = nullptr;
     Serial.println("[ws] 任务创建失败");
     return false;
   }
   wsUp = true;
+  wsBeat = millis();
   Serial.printf("[ws] 播放页 http://%s/  堆 %uK\n",
                 WiFi.localIP().toString().c_str(), (unsigned)(ESP.getFreeHeap() / 1024));
   return true;
+}
+
+// 停 HTTP 服务（关 WiFi 时调）：只停监听、不删对象 —— wsTask 可能正在 accept()。
+// wsUp=false 后 web 任务原地空转 100ms；看门狗也不再看它。
+static void wsStop() {
+  if (!wsUp) return;
+  wsUp = false;
+  if (wsSrv) wsSrv->end();
+  wsBad = 0;
+  wsStalls = 0;
+  Serial.println("[ws] 服务停");
 }
 
 static void wsReport() {

@@ -171,6 +171,16 @@ static uint32_t blSaveMs = 0;
 static const uint16_t DIM_TAB[] = { 0, 10, 20, 30, 60, 120, 300 };    // 秒
 #define DIM_N ((uint8_t)(sizeof(DIM_TAB) / sizeof(DIM_TAB[0])))
 
+// ★★ WiFi 开关 + 自动关闭（2026-12-31）：省电用，设置页可随时开/关；
+//   开启后过了 WIFI_OFF_TAB 设定的分钟数自动关射频（默认 10 分钟，0 = 永不自动关）。
+//   状态存 NVS（ui/wifi、ui/woff）；真正的开/关动作由主循环 wifiApply() 统一做。
+static bool     wifiOn       = true;      // 设置项：WiFi 总开关
+static uint8_t  wifiOffIdx   = 4;         // WIFI_OFF_TAB 下标（4 = 10 分钟）
+static uint32_t wifiOnMs     = 0;         // 本次开启的时刻（倒计时起点）
+static bool     wifiApplyReq = false;     // 待应用到硬件（置位后主循环去开/关）
+static const uint16_t WIFI_OFF_TAB[] = { 0, 1, 2, 5, 10, 15, 30, 60 };   // 分钟
+#define WIFI_OFF_N ((uint8_t)(sizeof(WIFI_OFF_TAB) / sizeof(WIFI_OFF_TAB[0])))
+
 static uint8_t blDimPct() {               // 调暗后输出多少
   uint16_t d = (uint16_t)blBright * 30 / 100;
   return d < 5 ? 5 : (uint8_t)d;
@@ -2230,12 +2240,6 @@ static void gifTick() {
   //   回到 GIF 页时 gotoPage() 会 gifEnsureBuf() 把它拿回来。
   if (!gif.raw && !gif.buf) return;
 
-  // ★ 自动调暗期间当屏保：降到 2fps（见下面 want）。原来全速时解码+推屏占 ~62% 时间，
-  //   是除背光/射频外最大的功耗。任何按键/串口把 blDimmed 清掉后，
-  //   这里立刻把 gifNextUs 拉回现在，不用等剩下的慢间隔。
-  static bool gifDimPrev = false;
-  if (gifDimPrev && !blDimmed) gifNextUs = micros();
-  gifDimPrev = blDimmed;
   // 单帧且已经画好（HUD 也收起了）→ 没事可做，别再重画
   if (gif.frames == 1 && gifStaticDone && !gifHudOn()) return;
 
@@ -2282,7 +2286,7 @@ static void gifTick() {
   if (gifDecUs  > gifDecMaxUs)  gifDecMaxUs  = gifDecUs;
   if (gifPushUs > gifPushMaxUs) gifPushMaxUs = gifPushUs;
   uint32_t want  = gifFrameMs(gifFrame) * 1000UL;
-  if (blDimmed && want < 500000UL) want = 500000UL;   // 调暗屏保：最多 2fps（省 SPI/CPU 大头）
+  // （自动调暗只动背光 PWM，不改帧率：动图照常 25fps 播）
   // ★ 单帧（静态图）不需要"下一帧"：blob 里的延时是 65535ms，直接拿来当节拍
   //   会让上面那条 ahead 变成 65 秒。压到 1 秒——HUD 收起来后 gifStaticDone
   //   就会让 gifTick 在开头直接 return，这一秒只是给 HUD 留重画机会。
@@ -2329,56 +2333,69 @@ static void gifTick() {
   }
 }
 
-// ---------------- 页 8：设置（自动调暗 / 亮度） ----------------
-// 只有两个键、两项参数，靠"选中项"切换：
-//   短按 A = 换选中项（DIM ⇄ BRIGHT）   短按 B = 翻到下一页
+// ---------------- 页 8：设置（自动调暗 / 亮度 / WiFi / WiFi 自动关闭） ----------------
+// 只有两个键、四项参数，靠"选中项"切换：
+//   短按 A = 换选中项（循环）           短按 B = 翻到下一页
 //   长按 A = 当前项减（按住连发）       长按 B = 当前项加
+//   选中 WIFI 一行时：长按（只认首次）= 切换开/关
 // 为什么短按 A 不翻页：没有第三个键，「换项」这个动作总得占一个按法。
 // 想往上一页就按 B 转一圈，或者 A+B 直接回时钟。
-static uint8_t setSel = 0;                  // 0 = 自动调暗时间，1 = 亮度
+#define SET_N 4
+static uint8_t setSel = 0;                  // 0 自动调暗 1 亮度 2 WiFi 3 WiFi 自动关闭
 
 static void drawSetPage() {
   char b[24];
   drawPageTag("SETTINGS");
+  const int bw = W - 28;                    // 进度条宽
 
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < SET_N; i++) {
     const bool sel = (setSel == i);
-    const int  y   = 44 + i * 80;
+    const int  y   = 38 + i * 46;
     const uint16_t col = sel ? C_CYAN : C_GRAY;
+    int pw = 0;
 
-    fillRect(0, y, W, 72, sel ? C_LINE : C_BG);     // 整行底（C_CARD 太暗，选中几乎看不出来）
-    if (sel) fillRect(0, y, 4, 72, C_CYAN);         // 左侧选中条
+    fillRect(0, y, W, 44, sel ? C_LINE : C_BG);     // 选中行底
+    if (sel) fillRect(0, y, 4, 44, C_CYAN);         // 左侧选中条
 
     if (i == 0) {
-      text("DIM AFTER", 16, y + 8, col, 1);
-      if (blDimIdx == 0)          snprintf(b, sizeof(b), "OFF");
+      text("DIM AFTER", 14, y + 6, col, 1);
+      if (blDimIdx == 0)               snprintf(b, sizeof(b), "OFF");
       else if (DIM_TAB[blDimIdx] < 60) snprintf(b, sizeof(b), "%us", (unsigned)DIM_TAB[blDimIdx]);
-      else                        snprintf(b, sizeof(b), "%umin", (unsigned)(DIM_TAB[blDimIdx] / 60));
-      text(b, W - 16 - textW(b, 2), y + 2, C_WHITE, 2);
-
-      const int bw = W - 32;
-      const int pw = (int)((uint32_t)bw * blDimIdx / (uint32_t)(DIM_N - 1));
-      fillRect(16, y + 40, bw, 6, C_TRACK);
-      if (pw > 0) fillRect(16, y + 40, pw, 6, sel ? C_CYAN : C_GRAY);
-      text("OFF", 16, y + 52, C_GRAY2, 1);
-      text("5m", W - 16 - textW("5m", 1), y + 52, C_GRAY2, 1);
-    } else {
-      text("BRIGHT", 16, y + 8, col, 1);
+      else                             snprintf(b, sizeof(b), "%umin", (unsigned)(DIM_TAB[blDimIdx] / 60));
+      pw = (int)((uint32_t)bw * blDimIdx / (uint32_t)(DIM_N - 1));
+    } else if (i == 1) {
+      text("BRIGHT", 14, y + 6, col, 1);
       snprintf(b, sizeof(b), "%u%%", (unsigned)blBright);
-      text(b, W - 16 - textW(b, 2), y + 2, C_WHITE, 2);
-
-      const int bw = W - 32;
-      const int pw = (int)((uint32_t)bw * (uint32_t)(blBright - 5) / 95U);
-      fillRect(16, y + 40, bw, 6, C_TRACK);
-      if (pw > 0) fillRect(16, y + 40, pw, 6, sel ? C_CYAN : C_GRAY);
-      snprintf(b, sizeof(b), "dim to %u%%", (unsigned)blDimPct());
-      text(b, 16, y + 52, C_GRAY2, 1);
+      pw = (int)((uint32_t)bw * (uint32_t)(blBright - 5) / 95U);
+    } else if (i == 2) {
+      text("WIFI", 14, y + 6, col, 1);
+      snprintf(b, sizeof(b), "%s", wifiOn ? "ON" : "OFF");
+      pw = wifiOn ? bw : 0;
+    } else {
+      text("AUTO OFF", 14, y + 6, col, 1);
+      if (WIFI_OFF_TAB[wifiOffIdx] == 0) snprintf(b, sizeof(b), "OFF");
+      else snprintf(b, sizeof(b), "%um", (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
+      pw = (int)((uint32_t)bw * wifiOffIdx / (uint32_t)(WIFI_OFF_N - 1));
     }
+    text(b, W - 14 - textW(b, 2), y + 2, C_WHITE, 2);
+    fillRect(14, y + 30, bw, 5, C_TRACK);
+    if (pw > 0) fillRect(14, y + 30, pw, 5, col);
   }
 
-  hline(14, W - 14, 200, C_LINE);
-  text("tap A: item", 14, 208, C_GRAY2, 1);
-  text("hold A-/B+", 14, 220, C_GRAY2, 1);
+  text("tap A: item  hold A-/B+", 14, 226, C_GRAY2, 1);
+}
+
+// 设置页里 WIFI 一行：长按（只认首次）切换开/关，实际动作交给 loop 的 wifiApply()
+static void wifiToggleByUser() {
+  wifiOn = !wifiOn;
+  wifiApplyReq = true;
+  wifiOnMs = millis();
+  blActMs = millis();
+  blDirty = true;
+  blSaveMs = millis();
+  fullRedraw = true;
+  if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
+  if (!quietLog) Serial.printf("[wifi] user -> %s\n", wifiOn ? "ON" : "OFF");
 }
 
 // 设置页调值：dir=+1 加、-1 减。长按的首次和连发都走这里（连发才能从 5% 扫到 100%）。
@@ -2390,7 +2407,7 @@ static void blAdjust(int dir) {
     if (i == (int)blDimIdx) return;               // 到头顶了，别刷屏
     blDimIdx = (uint8_t)i;
     if (blDimIdx == 0) { blDimmed = false; blSet(blBright); }
-  } else {                                        // 亮度，5~100 步进 5
+  } else if (setSel == 1) {                       // 亮度，5~100 步进 5
     int v = (int)blBright + (dir > 0 ? 5 : -5);
     if (v < 5) v = 5;
     if (v > 100) v = 100;
@@ -2398,14 +2415,24 @@ static void blAdjust(int dir) {
     blBright = (uint8_t)v;
     blDimmed = false;
     blSet(blBright);
+  } else if (setSel == 3) {                       // WiFi 自动关闭时长（0 = 永不）
+    int i = (int)wifiOffIdx + (dir > 0 ? 1 : -1);
+    if (i < 0) i = 0;
+    if (i > (int)WIFI_OFF_N - 1) i = (int)WIFI_OFF_N - 1;
+    if (i == (int)wifiOffIdx) return;
+    wifiOffIdx = (uint8_t)i;
+    if (wifiOn) wifiOnMs = millis();              // 改了时长就重新计时
+  } else {
+    return;                                       // WIFI 开关行走 wifiToggleByUser
   }
   blActMs = millis();                             // 调值本身就说明"有人在用"
   blDirty = true;
   blSaveMs = millis();
   fullRedraw = true;
   if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
-  if (!quietLog) Serial.printf("[bl] bright=%u%% dim=%us sel=%u\n",
-                               (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx], (unsigned)setSel);
+  if (!quietLog) Serial.printf("[bl] bright=%u%% dim=%us woff=%um sel=%u\n",
+                               (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx],
+                               (unsigned)WIFI_OFF_TAB[wifiOffIdx], (unsigned)setSel);
 }
 
 static void drawAll(const struct tm *t) {
@@ -2559,9 +2586,6 @@ static uint8_t wifiApIdx = 0;            // 当前在用 / 最近一次尝试的
 static void wifiBeginAp(uint8_t idx) {
   wifiApIdx = (uint8_t)(idx % WIFI_AP_COUNT);
   WiFi.mode(WIFI_STA);
-  // 省电：默认最大 19.5dBm，降到 15dBm（发射功率约 1/3）；家用 / 手机热点同屋足够，
-  // 发射峰值电流明显下降。切 mode 后重设一次（驱动里的配置不必依赖上次残留）。
-  WiFi.setTxPower(WIFI_POWER_15dBm);
   // ★ 上一轮还在 connecting 时直接 begin 会被驱动拒掉（"sta is connecting, cannot set config"），
   //   第二个热点根本没开始连。必须先断开，等状态落到 disconnected 再 begin。
   WiFi.disconnect(false, false);
@@ -2606,6 +2630,46 @@ static uint32_t wxRetryMs  = 0;
 static int      lastSec    = -1;
 static int      lastDay    = -1;
 static int      lastNet    = -1;     // 0 断 1 通
+
+// WiFi 重连状态（从 loop 局部静态挪到文件作用域：开关 WiFi 时要复位它）
+static uint32_t wifiRetryLast = 0;
+static uint8_t  wifiFail      = 0;
+static uint32_t wifiRetryGap  = 20000UL;
+
+// 每圈调一次：处理设置页/串口要求的开/关 + 超时自动关闭。
+// 注意 WiFi.mode()/disconnect() 偶尔要几十 ms，所以只在状态真正变化那一轮做。
+static void wifiApply() {
+  if (wifiOn && !wifiApplyReq && WIFI_OFF_TAB[wifiOffIdx] > 0 &&
+      (uint32_t)(millis() - wifiOnMs) >= (uint32_t)WIFI_OFF_TAB[wifiOffIdx] * 60000UL) {
+    if (!quietLog) Serial.printf("[wifi] 开启满 %u 分钟，自动关闭\n", (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
+    wifiOn = false;
+    wifiApplyReq = true;
+    blDirty = true;
+    blSaveMs = millis();
+  }
+  if (!wifiApplyReq) return;
+  wifiApplyReq = false;
+  if (wifiOn) {
+    Serial.println("[wifi] 开启");
+    wifiOnMs = millis();
+    wifiFail = 0;
+    wifiRetryGap = 20000UL;
+    wifiRetryLast = millis();
+    wsBad = 0;                      // 清掉关闭前可能留下的 stall 计数
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(true);
+    wifiBeginAp(wifiApIdx);         // 非阻塞：连接结果由 loop 的重试逻辑接手
+    wxRetryMs = millis() + 2000UL;  // 刚开网，天气/时间很快补一次
+    if (page != P_GIF) fullRedraw = true;
+  } else {
+    Serial.println("[wifi] 关闭");
+    wsStop();                       // 先停 HTTP 服务（否则看门狗/accept 会盯着死连接）
+    WiFi.disconnect(true, false);   // wifioff = true：关射频
+    WiFi.mode(WIFI_OFF);
+    lastNet = 0;
+    if (page != P_GIF) fullRedraw = true;
+  }
+}
 
 // ---------------- 按钮（轻触开关，内部上拉） ----------------
 struct Btn {
@@ -2807,9 +2871,9 @@ static void handleButtons() {
 
     if (kind == 1) {
       pendingFlipMs = td ? td : millis();     // 计时从"手指按下"算，不是从"程序看到"算
-      // 设置页：A 短按 = 换选中项（DIM ⇄ BRIGHT），不翻页；B 短按照旧翻下一页
+      // 设置页：A 短按 = 换选中项（四项循环），不翻页；B 短按照旧翻下一页
       if (page == P_SET && idx == 0) {
-        setSel ^= 1;
+        setSel = (uint8_t)((setSel + 1) % SET_N);
         fullRedraw = true;
         if (!spkBusy && spkQTail == spkQHead) spkPlay(SND_KEY);
         if (!quietLog) Serial.printf("[ui] set sel=%u\n", (unsigned)setSel);
@@ -2824,7 +2888,11 @@ static void handleButtons() {
 
     // ---- 长按：2 = 首次触发，3 = 按住不放的连发 ----
     if (page == P_SET) {
-      blAdjust(idx ? +1 : -1);                // 设置页：A 减 / B 加（连发能从 5% 扫到 100%）
+      if (setSel == 2) {                      // WIFI 行：长按只认首次 = 切换开/关
+        if (kind == 2) wifiToggleByUser();
+      } else {
+        blAdjust(idx ? +1 : -1);              // 设置页：A 减 / B 加（连发能从 5% 扫到 100%）
+      }
     } else if (page == P_MUSIC) {
       musicVol(idx ? +1 : -1);                // 音乐页：A 音量− / B 音量+（可按住扫）
     } else if (page == P_GIF && albumN > 1) {
@@ -2906,18 +2974,20 @@ static void handleSerial() {
     if (c == 'H') { btnPush(2, 2, millis()); continue; }   // 注入"双键同按"（回时钟）
     if (c == 'O') { gotoPage(P_SET); continue; }           // 直接跳到设置页（调亮度用）
     if (c == 'o') {                                        // 设置页：切换选中项（等价短按 A）
-      if (page == P_SET) { setSel ^= 1; fullRedraw = true; }
+      if (page == P_SET) { setSel = (uint8_t)((setSel + 1) % SET_N); fullRedraw = true; }
       Serial.printf("[ui] set sel=%u  page=%u\n", (unsigned)setSel, (unsigned)(page + 1));
       continue;
     }
+    if (c == 'W') { wifiToggleByUser(); continue; }        // 开关 WiFi（等价设置页长按）
     if (c == 'P') {                                        // 当前页面 / 音量 / 亮度 / 播放状态
       static const char *pn[] = { "GIF", "CLOCK", "FORECAST", "SUN", "MUSIC", "BAT", "SYS", "SET" };
-      Serial.printf("[ui] page=%u/%u %s  vol=%u%% mute=%d stream=%d | bl=%u%% dim=%us%c sel=%u\n",
+      Serial.printf("[ui] page=%u/%u %s  vol=%u%% mute=%d stream=%d | bl=%u%% dim=%us%c sel=%u | wifi=%s auto=%um\n",
                     (unsigned)(page + 1), (unsigned)PAGE_COUNT,
                     page < P_MAX ? pn[page] : "?", (unsigned)spkVol, (int)spkMute,
                     (int)mus.stream,
                     (unsigned)blPct, (unsigned)DIM_TAB[blDimIdx],
-                    blDimmed ? 'D' : ' ', (unsigned)setSel);
+                    blDimmed ? 'D' : ' ', (unsigned)setSel,
+                    wifiOn ? "ON" : "OFF", (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
       continue;
     }
     if (c == 'V') {                       // 专辑列表（tools/album.py 解析这个）
@@ -3244,18 +3314,24 @@ void setup() {
       uint8_t s = pf.getUChar("clk", 0);
       uint8_t b = pf.getUChar("bl",  BL_DEFAULT);
       uint8_t d = pf.getUChar("dim", 3);
+      uint8_t wf = pf.getUChar("wifi", 1);
+      uint8_t wo = pf.getUChar("woff", 4);
       pf.end();
       if (v <= 100) spkSetVol(v);
       if (s < CLK_STYLE_N) clkStyle = s;
       if (b >= 5 && b <= 100) blBright = b;
       if (d < DIM_N) blDimIdx = d;
+      if (wo < WIFI_OFF_N) wifiOffIdx = wo;
+      wifiOn = (wf != 0);
       blSet(blBright);                 // lcdInit 里先按 35% 亮了，这里换成用户设定值
-      Serial.printf("[vol] 恢复 %u%%   [ui] 表盘 %s   亮度 %u%%  调暗 %us\n",
+      Serial.printf("[vol] 恢复 %u%%   [ui] 表盘 %s   亮度 %u%%  调暗 %us  wifi=%u 自动关 %umin\n",
                     (unsigned)v, CLK_STYLE_NAME[clkStyle],
-                    (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx]);
+                    (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx],
+                    (unsigned)(wifiOn ? 1 : 0), (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
     }
   }
   blActMs = millis();                  // 开机这段不算"无人操作"，别刚亮就暗
+  wifiOnMs = millis();                 // WiFi 自动关闭倒计时从开机算
   pinMode(PIN_BTN_A, INPUT_PULLUP);   // 两个轻触开关：另一端接 GND
   pinMode(PIN_BTN_B, INPUT_PULLUP);
   delay(5);
@@ -3310,24 +3386,30 @@ void setup() {
   //   "Failed to deinit Wi-Fi driver (0x3001)"，WiFi 直接起不来。
   //   这块板子的内存是硬账，动一处就挤到别人。
 
-  connectWiFi(15000);
-  if (wifiUp()) {
-    splash("WIFI OK", WiFi.localIP().toString().c_str(), C_GREEN);
-    bool ntp = ntpSync(8000);
-    splash(ntp ? "NTP OK" : "NTP FAIL", ntp ? "syncing clock" : "retry in loop", ntp ? C_GREEN : C_ORG);
+  if (wifiOn) {
+    connectWiFi(15000);
+    if (wifiUp()) {
+      splash("WIFI OK", WiFi.localIP().toString().c_str(), C_GREEN);
+      bool ntp = ntpSync(8000);
+      splash(ntp ? "NTP OK" : "NTP FAIL", ntp ? "syncing clock" : "retry in loop", ntp ? C_GREEN : C_ORG);
+    } else {
+      splash("WIFI FAIL", "check SSID / 2.4G", C_RED);
+    }
   } else {
-    splash("WIFI FAIL", "check SSID / 2.4G", C_RED);
+    splash("WIFI OFF", "enable in SETTINGS", C_GRAY);   // 设置里关了 WiFi：不连、等 NTP 也就跳过
   }
 
-  splash("FETCHING WEATHER", "open-meteo.com", C_YEL);
-  fetchWeather();
-  if (!wx.ok) fetchWeather();      // ★ 刚连上 WiFi 时 DNS/TCP 常要第二次才稳，补一发
-  lastWxMs = millis();
-  // ★★ 失败必须留一个"重试时刻"。wxRetryMs 初值是 0，而 loop 里判断的是
-  //    (wxRetryMs && now > wxRetryMs) —— 为 0 就恒假，永远进不去。
-  //    以前这里只设 lastWxMs，于是「开机那一次拉天气失败 = 天气再也不会自己来」，
-  //    表现就是联网正常、时间正常、天气一栏一直空着，直到手动刷。
-  wxRetryMs = wx.ok ? 0 : millis() + 20000UL;
+  if (wifiUp()) {
+    splash("FETCHING WEATHER", "open-meteo.com", C_YEL);
+    fetchWeather();
+    if (!wx.ok) fetchWeather();      // ★ 刚连上 WiFi 时 DNS/TCP 常要第二次才稳，补一发
+    lastWxMs = millis();
+    // ★★ 失败必须留一个"重试时刻"。wxRetryMs 初值是 0，而 loop 里判断的是
+    //    (wxRetryMs && now > wxRetryMs) —— 为 0 就恒假，永远进不去。
+    //    以前这里只设 lastWxMs，于是「开机那一次拉天气失败 = 天气再也不会自己来」，
+    //    表现就是联网正常、时间正常、天气一栏一直空着，直到手动刷。
+    wxRetryMs = wx.ok ? 0 : millis() + 20000UL;
+  }
 
   audioLoad();          // 音频区：没有就只在日志里说一句，不影响启动
   // 双核流水线不在这里申请：见 gifTick()，只有切到 45/60fps 才建。
@@ -3350,9 +3432,10 @@ void loop() {
   handleSerial();
   handleButtons();
   blTick();                       // 自动调暗：无人操作满 N 秒就把背光压到设定值的 30%
-  // CPU 频率：GIF 全速 → 160MHz（保 25fps 有余量）；GIF 调暗(2fps) / 静态页 → 80MHz。
-  // 放在 blTick 之后、gifTick 之前：按键唤醒那一轮就升回 160，画面不卡。
-  cpuSetMhz((page == P_GIF && !blDimmed) ? 160 : 80);
+  // CPU 频率：GIF 页 → 160MHz（保 25fps 有余量）；静态页 / 音乐页 → 80MHz。
+  // 放在 blTick 之后、gifTick 之前：翻回 GIF 那一轮就升频，画面不卡。
+  cpuSetMhz(page == P_GIF ? 160 : 80);
+  wifiApply();                    // WiFi 开关 / 超时自动关闭（设置页或倒计时触发）
 
   // ★★ 放音乐时归还 GIF 帧缓冲：HTTP 任务只置 gifWantFree（见 gif_store.h），
   //   真正的 free 在这里做 —— 主循环和 gifTick 是同一个线程，天然不会撞车。
@@ -3409,7 +3492,7 @@ void loop() {
   {
     static bool psOff = false;
     bool busyWeb = (wsActT && millis() - wsActT < 120000UL);
-    bool needOff = mus.stream || busyWeb;
+    bool needOff = wifiOn && (mus.stream || busyWeb);
     if (needOff != psOff) {
       psOff = needOff;
       WiFi.setSleep(!needOff);
@@ -3593,13 +3676,20 @@ void loop() {
                                  (unsigned)clkStyle, CLK_STYLE_NAME[clkStyle]);
   }
 
-  // 亮度 / 调暗等待也攒 3 秒再写：长按连发一秒能改十几档，别把 flash 写穿
+  // 亮度 / 调暗等待 / WiFi 开关 / 自动关闭时长也攒 3 秒再写：长按连发一秒能改十几档，别把 flash 写穿
   if (blDirty && millis() - blSaveMs > 3000UL) {
     blDirty = false;
     Preferences pf;
-    if (pf.begin("ui", false)) { pf.putUChar("bl", blBright); pf.putUChar("dim", blDimIdx); pf.end(); }
-    if (!quietLog) Serial.printf("[ui] 亮度存 NVS = %u%% / %us\n",
-                                 (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx]);
+    if (pf.begin("ui", false)) {
+      pf.putUChar("bl",   blBright);
+      pf.putUChar("dim",  blDimIdx);
+      pf.putUChar("wifi", wifiOn ? 1 : 0);
+      pf.putUChar("woff", wifiOffIdx);
+      pf.end();
+    }
+    if (!quietLog) Serial.printf("[ui] 设置存 NVS = 亮度 %u%% / %us / wifi=%u / 自动关 %umin\n",
+                                 (unsigned)blBright, (unsigned)DIM_TAB[blDimIdx],
+                                 (unsigned)(wifiOn ? 1 : 0), (unsigned)WIFI_OFF_TAB[wifiOffIdx]);
   }
 
   // 天气：成功则 10 分钟一次，失败 60 秒后重试
@@ -3630,24 +3720,25 @@ void loop() {
   //   正好是 GIF 的十几帧（串口 gapmax 436009、画面明显一顿）。所以：
   //   停在 GIF 页时只做轻量 reconnect（几十 ms），等离开 GIF 页再补硬重启。
   // ★ 也别每 20 秒死磕：热点没开的时候那是纯浪费射频和日志，拉长到 60 秒一次。
-  static uint32_t lastRetry = 0;
-  static uint8_t  wifiFail  = 0;
-  static uint32_t retryGap  = 20000UL;
-  if (wifiUp()) {
+  // ★ WiFi 总开关关了就不重连（设置里关闭 / 超时自动关闭都在 wifiApply 里处理）。
+  if (!wifiOn) {
     wifiFail = 0;
-    retryGap = 20000UL;
-  } else if (millis() - lastRetry > retryGap) {
-    lastRetry = millis();
+    wifiRetryGap = 20000UL;
+  } else if (wifiUp()) {
+    wifiFail = 0;
+    wifiRetryGap = 20000UL;
+  } else if (millis() - wifiRetryLast > wifiRetryGap) {
+    wifiRetryLast = millis();
     if (wifiFail < 200) wifiFail++;            // 饱和，别让 uint8 回绕
     if (wifiFail >= 3 && page != P_GIF) {      // GIF 页先忍着，画面优先
       wifiFail = 0;
-      retryGap = 60000UL;
+      wifiRetryGap = 60000UL;
       Serial.printf("[wifi] 硬重启 STA -> %s\n", WIFI_APS[(wifiApIdx + 1) % WIFI_AP_COUNT].ssid);
       WiFi.disconnect(false, false);       // 只断连，不关射频、不清已存配置
       delay(20);
       wifiBeginAp((uint8_t)(wifiApIdx + 1));   // 换下一个热点（只有一个时就是原热点）
     } else {
-      retryGap = 15000UL;
+      wifiRetryGap = 15000UL;
       if (!quietLog) Serial.println("[wifi] reconnect...");
       WiFi.reconnect();
     }
